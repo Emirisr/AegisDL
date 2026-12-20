@@ -6,21 +6,31 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use url::Url;
 
 const MAX_REDIRECTS: usize = 6;
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
+/// Returns a shared, connection-pooled hardened HTTP client (avoids rebuilding TLS stores per job).
 pub fn build_hardened_http_client() -> Result<Client, SecurityError> {
-    Client::builder()
-        .redirect(Policy::none()) // Manual redirect loop validates EVERY hop against DNS SSRF!
-        .connect_timeout(Duration::from_secs(15))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| SecurityError::BlockedUrl(format!("Failed to initialize HTTP client: {e}")))
+    static SHARED_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    let res = SHARED_CLIENT.get_or_init(|| {
+        Client::builder()
+            .redirect(Policy::none()) // Manual redirect loop validates EVERY hop against DNS SSRF!
+            .connect_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+    });
+    match res {
+        Ok(c) => Ok(c.clone()),
+        Err(msg) => Err(SecurityError::BlockedUrl(msg.clone())),
+    }
 }
 
 /// Performs a GET request while manually following up to `MAX_REDIRECTS` hops and
@@ -148,7 +158,8 @@ where
         &safe_name,
     )?;
 
-    let mut file = tokio::fs::File::create(&dest).await?;
+    let raw_file = tokio::fs::File::create(&dest).await?;
+    let mut file = BufWriter::with_capacity(256 * 1024, raw_file);
     let total_bytes = resp.content_length();
     let mut downloaded: u64 = 0;
     let started = Instant::now();

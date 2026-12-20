@@ -12,11 +12,16 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF5); // #F4F4F
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xAA); // #A1A1AA
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5A, 0x5A, 0x64); // #5A5A64
 
-/// Crisp monochrome high-contrast primary CTA (Vercel / Cursor / Cobalt style — zero dusty blue boxes)
-pub const CTA_BG: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF5);
-pub const CTA_TEXT: Color32 = Color32::from_rgb(0x09, 0x09, 0x0B);
-pub const CTA_DISABLED_BG: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x23);
-pub const CTA_DISABLED_TEXT: Color32 = Color32::from_rgb(0x71, 0x71, 0x7A);
+/// Refined anodized graphite primary CTA (smooth tactile hover/press — zero glaring white or dark-on-dark flip)
+pub const CTA_BG: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x33);
+pub const CTA_BG_HOVER: Color32 = Color32::from_rgb(0x38, 0x38, 0x42);
+pub const CTA_BG_PRESSED: Color32 = Color32::from_rgb(0x22, 0x22, 0x29);
+pub const CTA_BORDER: Color32 = Color32::from_rgb(0x46, 0x46, 0x52);
+pub const CTA_BORDER_HOVER: Color32 = Color32::from_rgb(0x60, 0x60, 0x70);
+pub const CTA_TEXT: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF5);
+pub const CTA_DISABLED_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x1A);
+pub const CTA_DISABLED_BORDER: Color32 = Color32::from_rgb(0x22, 0x22, 0x27);
+pub const CTA_DISABLED_TEXT: Color32 = Color32::from_rgb(0x52, 0x52, 0x5B);
 
 pub const PROGRESS_FILL: Color32 = Color32::from_rgb(0xE4, 0xE4, 0xE7);
 

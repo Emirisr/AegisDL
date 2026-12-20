@@ -10,7 +10,8 @@ use crate::security::integrity::ToolSuite;
 use crate::security::SecurityAudit;
 use crate::ui::theme::{
     BG_CANVAS, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, CTA_BG,
-    CTA_DISABLED_BG, CTA_DISABLED_TEXT, CTA_TEXT, DANGER_BG, DANGER_BORDER, DANGER_TEXT,
+    CTA_BG_HOVER, CTA_BG_PRESSED, CTA_BORDER, CTA_BORDER_HOVER, CTA_DISABLED_BG,
+    CTA_DISABLED_BORDER, CTA_DISABLED_TEXT, CTA_TEXT, DANGER_BG, DANGER_BORDER, DANGER_TEXT,
     PROGRESS_FILL, SAFE_BG, SAFE_BORDER, SAFE_TEXT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     WARN_BG, WARN_BORDER, WARN_TEXT,
 };
@@ -19,7 +20,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -35,6 +36,7 @@ const NAV_TAB_SIZE: Vec2 = Vec2::new(96.0, 28.0);
 const ACTION_BTN_SIZE: Vec2 = Vec2::new(104.0, 38.0);
 const CONTROL_COMBO_WIDTH: f32 = 168.0;
 const SMALL_BTN_SIZE: Vec2 = Vec2::new(72.0, 26.0);
+const TOAST_DURATION_SECS: f32 = 3.5;
 
 pub struct AegisApp {
     rt: Arc<Runtime>,
@@ -293,15 +295,14 @@ impl eframe::App for AegisApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // Auto-dismiss transient success toast after 3 seconds
+        // Auto-dismiss transient success toast smoothly (60/144fps while countdown bar drains)
         if let Some((_, ok, created_at)) = &self.status_banner
             && *ok
         {
-            let elapsed = created_at.elapsed();
-            if elapsed >= Duration::from_secs(3) {
+            if created_at.elapsed().as_secs_f32() >= TOAST_DURATION_SECS {
                 self.status_banner = None;
             } else {
-                ctx.request_repaint_after(Duration::from_millis(200));
+                ctx.request_repaint();
             }
         }
 
@@ -450,18 +451,8 @@ impl AegisApp {
                     "Download"
                 };
 
-                // High-contrast crisp off-white primary CTA (Vercel / Cursor / Cobalt style)
-                let (fill, text_col) = if can_dl {
-                    (CTA_BG, CTA_TEXT)
-                } else {
-                    (CTA_DISABLED_BG, CTA_DISABLED_TEXT)
-                };
-                let dl_btn = egui::Button::new(RichText::new(dl_label).strong().color(text_col))
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
-                    .min_size(ACTION_BTN_SIZE);
-
-                if ui.add_enabled(can_dl, dl_btn).clicked() {
+                // Refined anodized graphite primary CTA with smooth hover/press transitions
+                if primary_action_button(ctx, ui, "main_download_cta", dl_label, ACTION_BTN_SIZE, can_dl) {
                     self.on_download_clicked(ctx);
                 }
             });
@@ -620,20 +611,15 @@ impl AegisApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (fill, fg) = if selected_count > 0 {
-                            (CTA_BG, CTA_TEXT)
-                        } else {
-                            (CTA_DISABLED_BG, CTA_DISABLED_TEXT)
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(format!("Download ({selected_count})"))
-                                .strong()
-                                .color(fg),
-                        )
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .min_size(Vec2::new(128.0, 26.0));
-                        if ui.add_enabled(selected_count > 0, btn).clicked() {
+                        let dl_lbl = format!("Download ({selected_count})");
+                        if primary_action_button(
+                            ctx,
+                            ui,
+                            "picker_download_cta",
+                            &dl_lbl,
+                            Vec2::new(128.0, 26.0),
+                            selected_count > 0,
+                        ) {
                             launch_selected = Some((probed.items.clone(), probed.title.clone()));
                         }
                     });
@@ -941,15 +927,40 @@ impl AegisApp {
     }
 
     fn render_settings_view(&mut self, ui: &mut egui::Ui) {
-        if let Some((ref msg, ok, _)) = self.status_banner {
+        if let Some((ref msg, ok, created_at)) = self.status_banner {
             let (bg, brd, fg) = if ok {
                 (SAFE_BG, SAFE_BORDER, SAFE_TEXT)
             } else {
                 (DANGER_BG, DANGER_BORDER, DANGER_TEXT)
             };
-            full_width_card(ui, bg, brd, 8, 10, |ui| {
-                ui.label(RichText::new(msg).color(fg).size(12.5));
-            });
+            let target_inner = (ui.available_width() - 24.0).max(120.0);
+            let resp = Frame::NONE
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, brd))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(target_inner);
+                    ui.label(RichText::new(msg).color(fg).size(12.5));
+                });
+
+            // Smooth right-to-left draining countdown bar along bottom of timed toast
+            if ok {
+                let remaining =
+                    (1.0 - (created_at.elapsed().as_secs_f32() / TOAST_DURATION_SECS)).clamp(0.0, 1.0);
+                let rect = resp.response.rect;
+                let bar_h = 2.5_f32;
+                let inset = 4.0_f32;
+                let full_w = (rect.width() - inset * 2.0).max(0.0);
+                let bar_w = full_w * remaining;
+                if bar_w > 0.5 {
+                    let bar_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + inset, rect.max.y - bar_h - 1.0),
+                        Vec2::new(bar_w, bar_h),
+                    );
+                    ui.painter().rect_filled(bar_rect, CornerRadius::same(2), fg);
+                }
+            }
             ui.add_space(12.0);
         }
 
@@ -1152,6 +1163,62 @@ fn is_direct_download_candidate(url: &str) -> bool {
     ]
     .iter()
     .any(|host| lower.contains(host))
+}
+
+fn primary_action_button(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    size: Vec2,
+    enabled: bool,
+) -> bool {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    let hover_t = ctx.animate_bool_with_time(
+        ui.id().with(id_salt).with("hover"),
+        enabled && resp.hovered(),
+        0.12,
+    );
+
+    let (fill, border, text_col) = if !enabled {
+        (CTA_DISABLED_BG, CTA_DISABLED_BORDER, CTA_DISABLED_TEXT)
+    } else if resp.is_pointer_button_down_on() {
+        (CTA_BG_PRESSED, CTA_BORDER, CTA_TEXT)
+    } else {
+        (
+            lerp_color(CTA_BG, CTA_BG_HOVER, hover_t),
+            lerp_color(CTA_BORDER, CTA_BORDER_HOVER, hover_t),
+            lerp_color(CTA_TEXT, egui::Color32::WHITE, hover_t),
+        )
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        text_col,
+    );
+
+    enabled && resp.clicked()
 }
 
 fn full_width_card(

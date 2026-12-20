@@ -218,11 +218,11 @@ where
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
 
-    // 16-connection parallel downloader via SHA-256 verified aria2c.exe (eliminates single-stream throttling!)
+    // 16-connection parallel downloader via SHA-256 verified aria2c.exe (maximizes line throughput!)
     if let Some(ref a2) = tools.aria2c {
         cmd.arg("--downloader").arg(a2).args([
             "--downloader-args",
-            "aria2c:--no-conf=true -x 16 -s 16 -k 1M --file-allocation=none --summary-interval=1 --console-log-level=warn",
+            "aria2c:--no-conf=true -x 16 -s 16 -k 1M --file-allocation=none --enable-http-pipelining=true --optimize-concurrent-downloads=true --max-tries=5 --retry-wait=1 --summary-interval=1 --console-log-level=warn",
         ]);
     }
 
