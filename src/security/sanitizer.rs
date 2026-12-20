@@ -61,6 +61,8 @@ pub async fn probe_media_streams(
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
             "-print_format",
             "json",
             "-show_format",
@@ -618,7 +620,9 @@ async fn run_ffmpeg(
     post_input_args: &[&str],
     output: &Path,
 ) -> Result<(), SecurityError> {
+    // `-protocol_whitelist file` blocks malicious crafted media files from triggering FFmpeg SSRF/network CVEs (0ms cost!)
     let out = hardened_command(ffmpeg_exe)
+        .args(["-protocol_whitelist", "file"])
         .args(pre_input_args)
         .arg(input)
         .args(post_input_args)

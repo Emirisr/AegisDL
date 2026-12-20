@@ -123,9 +123,7 @@ fn default_parallel_downloads() -> usize {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let output_dir = directories::UserDirs::new()
-            .and_then(|u| u.download_dir().map(|p| p.join("AegisDL")))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Downloads\AegisDL"));
+        let output_dir = PathBuf::from(r"C:\AegisDL");
         Self {
             output_dir,
             max_file_size_mb: 0,    // 0 = Unlimited (no artificial cap on 4K/8K films)

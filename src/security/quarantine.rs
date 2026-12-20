@@ -88,9 +88,23 @@ impl QuarantineJob {
             fs::copy(&canonical_clean, &dest)?;
             let _ = fs::remove_file(&canonical_clean);
         }
+
+        // Write standard Windows Mark-of-the-Web (ZoneId=3) ADS (<0.1ms, zero speed cost, extra OS SmartScreen layer)
+        write_mark_of_the_web(&dest);
+
         Ok(dest)
     }
 }
+
+#[cfg(windows)]
+fn write_mark_of_the_web(path: &Path) {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let _ = fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+#[cfg(not(windows))]
+fn write_mark_of_the_web(_path: &Path) {}
 
 impl Drop for QuarantineJob {
     fn drop(&mut self) {
