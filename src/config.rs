@@ -80,21 +80,19 @@ impl VideoQuality {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaylistScope {
     FullPlaylist,
-    SingleItem,
+    SelectItems,
+    #[serde(alias = "SingleItem")]
+    ThisVideo,
 }
 
 impl PlaylistScope {
     pub fn label(self) -> &'static str {
         match self {
             PlaylistScope::FullPlaylist => "Full Playlist",
-            PlaylistScope::SingleItem => "Single Item",
+            PlaylistScope::SelectItems => "Select Items",
+            PlaylistScope::ThisVideo => "This Video",
         }
     }
-
-    pub const ALL: [PlaylistScope; 2] = [
-        PlaylistScope::FullPlaylist,
-        PlaylistScope::SingleItem,
-    ];
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +122,7 @@ impl Default for AppConfig {
             .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Downloads\AegisDL"));
         Self {
             output_dir,
-            max_file_size_mb: 8192, // Up to 8 GB per single file
+            max_file_size_mb: 0,    // 0 = Unlimited (no artificial cap on 4K/8K films)
             max_gallery_items: 0,   // 0 = Unlimited (handles 238+ episode series & large music playlists)
             enable_defender_scan: true,
             enable_ffmpeg_sanitize: true,

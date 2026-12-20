@@ -2,8 +2,9 @@ pub mod theme;
 
 use crate::config::{AppConfig, DownloadMode, PlaylistScope, VideoQuality};
 use crate::engine::{
-    analyze_url, execute_download_job, url_looks_like_playlist, DownloadJobView, EngineEvent,
-    GateState, GateStrip, JobRequest, JobStatus, ProbedKind, ProbedMedia,
+    analyze_url, execute_download_job, url_has_specific_video_id, url_looks_like_playlist,
+    DownloadJobView, EngineEvent, GateState, GateStrip, JobRequest, JobStatus, ProbedKind,
+    ProbedMedia,
 };
 use crate::security::defender::locate_mpcmdrun;
 use crate::security::integrity::ToolSuite;
@@ -19,6 +20,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -51,6 +53,7 @@ pub struct AegisApp {
     inspecting: bool,
     inspect_error: Option<String>,
     probed: Option<ProbedMedia>,
+    picker_search: String,
 
     next_job_id: u64,
     jobs: Vec<DownloadJobView>,
@@ -58,7 +61,7 @@ pub struct AegisApp {
 
     tx: UnboundedSender<EngineEvent>,
     rx: UnboundedReceiver<EngineEvent>,
-    status_banner: Option<(String, bool)>,
+    status_banner: Option<(String, bool, Instant)>,
 }
 
 impl AegisApp {
@@ -89,6 +92,7 @@ impl AegisApp {
             inspecting: false,
             inspect_error: None,
             probed: None,
+            picker_search: String::new(),
             next_job_id: 1,
             jobs: Vec::new(),
             cancel_flags: HashMap::new(),
@@ -106,12 +110,16 @@ impl AegisApp {
                     match res {
                         Ok(media) => {
                             self.inspect_error = None;
-                            // Smart one-click flow:
-                            // - Single item OR direct platform video/playlist -> start downloading immediately!
-                            // - Generic webpage with multiple mixed assets -> show clean inline picker!
-                            let is_generic_multi = media.extractor.contains("Web Sniffer")
-                                && media.items.len() > 1;
-                            if is_generic_multi {
+                            // Show picker when:
+                            // - User explicitly chose "Select Items" on a playlist, OR
+                            // - Generic webpage returned multiple mixed assets.
+                            let wants_picker = (url_looks_like_playlist(&self.url_input)
+                                && self.playlist_scope == PlaylistScope::SelectItems
+                                && media.items.len() > 1)
+                                || (media.extractor.contains("Web Sniffer")
+                                    && media.items.len() > 1);
+                            if wants_picker {
+                                self.picker_search.clear();
                                 self.probed = Some(media);
                             } else {
                                 self.probed = None;
@@ -181,12 +189,15 @@ impl AegisApp {
         self.inspect_error = None;
         self.probed = None;
 
-        if is_direct_download_candidate(&url) {
+        let wants_playlist_picker =
+            url_looks_like_playlist(&url) && self.playlist_scope == PlaylistScope::SelectItems;
+
+        if !wants_playlist_picker && is_direct_download_candidate(&url) {
             self.launch_download_job(ctx, None, None);
             return;
         }
 
-        // Unknown / generic webpage: inspect automatically behind the single Download button
+        // Generic webpage OR "Select Items" playlist mode: inspect automatically behind Download
         self.inspecting = true;
         let tx = self.tx.clone();
         let tools = self.tools.as_ref().ok().cloned();
@@ -239,7 +250,7 @@ impl AegisApp {
         let scope = if url_looks_like_playlist(&url) {
             self.playlist_scope
         } else {
-            PlaylistScope::SingleItem
+            PlaylistScope::ThisVideo
         };
 
         let req = JobRequest {
@@ -270,10 +281,10 @@ impl AegisApp {
         self.defender_path = locate_mpcmdrun().map(|p| p.display().to_string());
         match &self.tools {
             Ok(_) => {
-                self.status_banner = Some(("All binaries verified.".into(), true));
+                self.status_banner = Some(("All binaries verified.".into(), true, Instant::now()));
             }
             Err(e) => {
-                self.status_banner = Some((e.clone(), false));
+                self.status_banner = Some((e.clone(), false, Instant::now()));
             }
         }
     }
@@ -282,6 +293,18 @@ impl AegisApp {
 impl eframe::App for AegisApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+
+        // Auto-dismiss transient success toast after 3 seconds
+        if let Some((_, ok, created_at)) = &self.status_banner
+            && *ok
+        {
+            let elapsed = created_at.elapsed();
+            if elapsed >= Duration::from_secs(3) {
+                self.status_banner = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
 
         // Minimal Frameless Header Bar (pure neutral carbon, zero VPN/status bloat)
         egui::TopBottomPanel::top("aegis_header")
@@ -374,7 +397,7 @@ impl AegisApp {
         // Only surface tool error if something is actually broken
         let mut trigger_reverify = false;
         if let Err(ref err) = self.tools {
-            surface_frame(DANGER_BG, DANGER_BORDER, 10, 14).show(ui, |ui| {
+            full_width_card(ui, DANGER_BG, DANGER_BORDER, 10, 14, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(err).color(DANGER_TEXT).size(12.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -394,7 +417,7 @@ impl AegisApp {
         }
 
         // UNIFIED COMMAND BAR (Paste + Download equal 104x38; ZERO Analyze button!)
-        surface_frame(BG_SURFACE, BORDER_SUBTLE, 12, 14).show(ui, |ui| {
+        full_width_card(ui, BG_SURFACE, BORDER_SUBTLE, 12, 14, |ui| {
             let mut enter_pressed = false;
             ui.horizontal(|ui| {
                 // 2 equal 104x38 buttons + 2x8px gaps = 224px
@@ -492,13 +515,27 @@ impl AegisApp {
 
                 // Contextual Playlist selector — appears ONLY when pasted URL is actually a playlist!
                 if show_playlist {
+                    let has_vid = url_has_specific_video_id(&self.url_input);
+                    if !has_vid && self.playlist_scope == PlaylistScope::ThisVideo {
+                        self.playlist_scope = PlaylistScope::FullPlaylist;
+                    }
+                    let scopes: &[PlaylistScope] = if has_vid {
+                        &[
+                            PlaylistScope::FullPlaylist,
+                            PlaylistScope::SelectItems,
+                            PlaylistScope::ThisVideo,
+                        ]
+                    } else {
+                        &[PlaylistScope::FullPlaylist, PlaylistScope::SelectItems]
+                    };
+
                     ui.add_space(12.0);
                     ui.label(RichText::new("Playlist").color(TEXT_MUTED).size(12.0));
                     egui::ComboBox::from_id_salt("playlist_combo")
                         .selected_text(self.playlist_scope.label())
                         .width(126.0)
                         .show_ui(ui, |ui| {
-                            for p in PlaylistScope::ALL {
+                            for &p in scopes {
                                 if ui
                                     .selectable_value(&mut self.playlist_scope, p, p.label())
                                     .changed()
@@ -526,20 +563,20 @@ impl AegisApp {
         // Inline error from automatic webpage inspection
         if let Some(ref err) = self.inspect_error {
             ui.add_space(12.0);
-            surface_frame(DANGER_BG, DANGER_BORDER, 10, 12).show(ui, |ui| {
+            full_width_card(ui, DANGER_BG, DANGER_BORDER, 10, 12, |ui| {
                 ui.label(RichText::new(err).color(DANGER_TEXT).size(12.5));
             });
         }
 
-        // Inline multi-asset picker (only appears automatically when user downloads a generic page with multiple assets)
+        // Inline multi-item picker (Select Items on playlists OR multi-asset generic webpages)
         let mut launch_selected: Option<(Vec<crate::engine::ProbedItem>, String)> = None;
         let mut clear_probed = false;
         if let Some(ref mut probed) = self.probed {
             ui.add_space(12.0);
-            surface_frame(BG_SURFACE, BORDER_STRONG, 12, 14).show(ui, |ui| {
+            full_width_card(ui, BG_SURFACE, BORDER_STRONG, 12, 14, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{} ({} found)", probed.title, probed.items.len()))
+                        RichText::new(format!("{} ({} items)", probed.title, probed.items.len()))
                             .strong()
                             .size(13.5)
                             .color(TEXT_PRIMARY),
@@ -555,23 +592,26 @@ impl AegisApp {
                 });
 
                 ui.add_space(8.0);
+                // Live search filter for huge playlists (e.g. find episode 42 out of 238!)
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 30.0),
+                    egui::TextEdit::singleline(&mut self.picker_search)
+                        .hint_text("Filter by title or episode number...")
+                        .margin(Margin::symmetric(10, 5)),
+                );
+
+                ui.add_space(8.0);
                 let selected_count = probed.items.iter().filter(|i| i.selected).count();
+                let query = self.picker_search.trim().to_ascii_lowercase();
                 ui.horizontal(|ui| {
                     if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new("All")).clicked() {
-                        for item in &mut probed.items {
-                            item.selected = true;
-                        }
-                    }
-                    if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new("Video")).clicked() {
-                        for item in &mut probed.items {
-                            item.selected =
-                                matches!(item.kind, ProbedKind::Video | ProbedKind::Stream);
-                        }
-                    }
-                    if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new("Images")).clicked() {
-                        for item in &mut probed.items {
-                            item.selected =
-                                matches!(item.kind, ProbedKind::Image | ProbedKind::AnimatedImage);
+                        for (idx, item) in probed.items.iter_mut().enumerate() {
+                            if query.is_empty()
+                                || item.title.to_ascii_lowercase().contains(&query)
+                                || format!("{:03}", idx + 1).contains(&query)
+                            {
+                                item.selected = true;
+                            }
                         }
                     }
                     if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new("None")).clicked() {
@@ -603,20 +643,27 @@ impl AegisApp {
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt("probed_scroll")
-                    .max_height(220.0)
+                    .max_height(260.0)
                     .show(ui, |ui| {
                         for (idx, item) in probed.items.iter_mut().enumerate() {
+                            let num_str = format!("{:03}", idx + 1);
+                            if !query.is_empty()
+                                && !item.title.to_ascii_lowercase().contains(&query)
+                                && !num_str.contains(&query)
+                            {
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut item.selected, "");
                                 ui.label(
-                                    RichText::new(format!("{:02}", idx + 1))
+                                    RichText::new(num_str)
                                         .monospace()
                                         .size(11.5)
                                         .color(TEXT_MUTED),
                                 );
                                 quiet_tag(ui, item.kind.badge());
                                 ui.label(
-                                    RichText::new(truncate_str(&item.title, 68))
+                                    RichText::new(truncate_str(&item.title, 76))
                                         .color(TEXT_PRIMARY)
                                         .size(12.5),
                                 );
@@ -681,7 +728,7 @@ impl AegisApp {
                 _ => BORDER_SUBTLE,
             };
 
-            surface_frame(BG_SURFACE, border, 10, 12).show(ui, |ui| {
+            full_width_card(ui, BG_SURFACE, border, 10, 12, |ui| {
                 ui.horizontal(|ui| {
                     let (st_text, st_col) = status_label(job.status);
                     ui.label(RichText::new(st_text).size(11.5).strong().color(st_col));
@@ -762,7 +809,7 @@ impl AegisApp {
 
                 if job.expanded {
                     ui.add_space(8.0);
-                    surface_frame(BG_ELEVATED, BORDER_SUBTLE, 6, 10).show(ui, |ui| {
+                    full_width_card(ui, BG_ELEVATED, BORDER_SUBTLE, 6, 10, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             gate_dot(ui, "URL", job.gates.url_ssrf);
                             gate_dot(ui, "Tools", job.gates.integrity);
@@ -836,19 +883,19 @@ impl AegisApp {
     }
 
     fn render_settings_view(&mut self, ui: &mut egui::Ui) {
-        if let Some((ref msg, ok)) = self.status_banner {
+        if let Some((ref msg, ok, _)) = self.status_banner {
             let (bg, brd, fg) = if ok {
                 (SAFE_BG, SAFE_BORDER, SAFE_TEXT)
             } else {
                 (DANGER_BG, DANGER_BORDER, DANGER_TEXT)
             };
-            surface_frame(bg, brd, 8, 10).show(ui, |ui| {
+            full_width_card(ui, bg, brd, 8, 10, |ui| {
                 ui.label(RichText::new(msg).color(fg).size(12.5));
             });
             ui.add_space(12.0);
         }
 
-        surface_frame(BG_SURFACE, BORDER_SUBTLE, 10, 16).show(ui, |ui| {
+        full_width_card(ui, BG_SURFACE, BORDER_SUBTLE, 10, 16, |ui| {
             ui.label(RichText::new("Storage").strong().size(14.0));
             ui.add_space(8.0);
 
@@ -880,21 +927,19 @@ impl AegisApp {
                 if ui
                     .add(
                         egui::DragValue::new(&mut self.cfg.max_file_size_mb)
-                            .range(50..=32768)
-                            .speed(64),
+                            .range(0..=1_048_576)
+                            .speed(128),
                     )
                     .changed()
                 {
                     self.cfg.save();
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "{:.1} GB",
-                        self.cfg.max_file_size_mb as f64 / 1024.0
-                    ))
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-                );
+                let size_hint = if self.cfg.max_file_size_mb == 0 {
+                    "Unlimited".to_string()
+                } else {
+                    format!("{:.1} GB", self.cfg.max_file_size_mb as f64 / 1024.0)
+                };
+                ui.label(RichText::new(size_hint).size(12.0).color(TEXT_MUTED));
             });
 
             ui.horizontal(|ui| {
@@ -916,7 +961,7 @@ impl AegisApp {
 
         ui.add_space(12.0);
 
-        surface_frame(BG_SURFACE, BORDER_SUBTLE, 10, 16).show(ui, |ui| {
+        full_width_card(ui, BG_SURFACE, BORDER_SUBTLE, 10, 16, |ui| {
             ui.label(RichText::new("Security").strong().size(14.0));
             ui.add_space(8.0);
 
@@ -956,7 +1001,7 @@ impl AegisApp {
                 || !self.cfg.verify_tool_hashes
             {
                 ui.add_space(6.0);
-                surface_frame(WARN_BG, WARN_BORDER, 6, 8).show(ui, |ui| {
+                full_width_card(ui, WARN_BG, WARN_BORDER, 6, 8, |ui| {
                     ui.label(
                         RichText::new("Some security checks are turned off.")
                             .size(12.0)
@@ -968,7 +1013,7 @@ impl AegisApp {
 
         ui.add_space(12.0);
 
-        surface_frame(BG_SURFACE, BORDER_SUBTLE, 10, 16).show(ui, |ui| {
+        full_width_card(ui, BG_SURFACE, BORDER_SUBTLE, 10, 16, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Binaries").strong().size(14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1051,12 +1096,24 @@ fn is_direct_download_candidate(url: &str) -> bool {
     .any(|host| lower.contains(host))
 }
 
-fn surface_frame(fill: egui::Color32, border: egui::Color32, radius: u8, margin: i8) -> Frame {
+fn full_width_card(
+    ui: &mut egui::Ui,
+    fill: egui::Color32,
+    border: egui::Color32,
+    radius: u8,
+    margin: i8,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let target_inner = (ui.available_width() - (margin as f32 * 2.0)).max(120.0);
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(radius))
         .inner_margin(Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_width(target_inner);
+            add_contents(ui);
+        });
 }
 
 fn sliding_segmented_tabs(ctx: &egui::Context, ui: &mut egui::Ui, active: &mut ActiveTab) {

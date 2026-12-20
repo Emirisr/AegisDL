@@ -374,7 +374,7 @@ pub async fn execute_download_job(
         }
     };
 
-    let max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let max_bytes = max_file_size_bytes(cfg.max_file_size_mb);
     emit_progress(JobStatus::Downloading, 0.12, "Downloading...".into(), &gates);
 
     let fetch_res = fetch_single_into_quarantine(
@@ -510,7 +510,7 @@ async fn run_streaming_playlist_job(
         format!("Streaming {total} items one-by-one into '{folder_name}'"),
     );
 
-    let max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let max_bytes = max_file_size_bytes(cfg.max_file_size_mb);
     let mut released_all: Vec<ReleasedFile> = Vec::new();
     let mut skipped_existing = 0usize;
     let mut failed_items = 0usize;
@@ -983,7 +983,7 @@ async fn fetch_single_into_quarantine<F>(
 where
     F: FnMut(f32, String),
 {
-    let single_only = req.playlist_scope == PlaylistScope::SingleItem;
+    let single_only = req.playlist_scope == PlaylistScope::ThisVideo;
 
     if let Some(items) = &req.selected_items {
         let chosen: Vec<&ProbedItem> = items.iter().filter(|i| i.selected).collect();
@@ -1234,6 +1234,19 @@ where
     Ok(())
 }
 
+pub fn url_has_specific_video_id(url_str: &str) -> bool {
+    let lower = url_str.to_ascii_lowercase();
+    lower.contains("watch?v=") || lower.contains("&v=") || lower.contains("youtu.be/")
+}
+
+fn max_file_size_bytes(max_mb: u64) -> u64 {
+    if max_mb == 0 {
+        u64::MAX
+    } else {
+        max_mb.saturating_mul(1024 * 1024)
+    }
+}
+
 pub fn url_looks_like_playlist(url_str: &str) -> bool {
     let lower = url_str.to_ascii_lowercase();
     lower.contains("list=")
@@ -1383,7 +1396,7 @@ mod tests {
             url: "https://httpbin.org/image/png".into(),
             mode: DownloadMode::ImageOriginal,
             quality: VideoQuality::Best,
-            playlist_scope: PlaylistScope::SingleItem,
+            playlist_scope: PlaylistScope::ThisVideo,
             selected_items: None,
             playlist_title: None,
         };

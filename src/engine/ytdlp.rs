@@ -183,7 +183,6 @@ where
     }
 
     let format_selector = build_format_selector(mode, quality);
-    let max_size_arg = format!("{max_file_size_mb}M");
 
     let mut cmd = hardened_command(&tools.ytdlp);
     cmd.args([
@@ -199,14 +198,16 @@ where
         "20",
         "--retries",
         "3",
-        "--max-filesize",
-        &max_size_arg,
         "--ffmpeg-location",
     ])
     .arg(&tools.tools_dir)
     .arg("--paths")
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
+
+    if max_file_size_mb > 0 {
+        cmd.args(["--max-filesize", &format!("{max_file_size_mb}M")]);
+    }
 
     if single_item_only {
         cmd.arg("--no-playlist");
