@@ -21,7 +21,7 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("AegisDL")
         .with_inner_size([1040.0, 720.0])
-        .with_min_inner_size([860.0, 560.0])
+        .with_min_inner_size([920.0, 560.0])
         .with_icon(Arc::new(load_window_icon()));
 
     let options = eframe::NativeOptions {

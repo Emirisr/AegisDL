@@ -29,6 +29,7 @@ enum ActiveTab {
 }
 
 const MAX_COLUMN_WIDTH: f32 = 760.0;
+const PLAYLIST_COLUMN_WIDTH: f32 = 868.0;
 const NAV_TAB_SIZE: Vec2 = Vec2::new(96.0, 28.0);
 const ACTION_BTN_SIZE: Vec2 = Vec2::new(104.0, 38.0);
 const CONTROL_COMBO_WIDTH: f32 = 168.0;
@@ -321,7 +322,19 @@ impl eframe::App for AegisApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let col_w = ui.available_width().min(MAX_COLUMN_WIDTH);
+                        let target_col_w = if self.tab == ActiveTab::Downloads
+                            && url_looks_like_playlist(&self.url_input)
+                        {
+                            PLAYLIST_COLUMN_WIDTH
+                        } else {
+                            MAX_COLUMN_WIDTH
+                        };
+                        let anim_col_w = ctx.animate_value_with_time(
+                            egui::Id::new("aegis_col_width_slide"),
+                            target_col_w,
+                            0.18,
+                        );
+                        let col_w = ui.available_width().min(anim_col_w);
                         let side_pad = ((ui.available_width() - col_w) * 0.5).max(0.0);
 
                         // Generous calm centering when idle (like Cobalt / Claude / Raycast)
