@@ -1,0 +1,7 @@
+/target/
+/tools/*.exe
+/tools/tools.lock.json
+/.quarantine/
+/.aegisdl_quarantine/
+/*.log
+*.pdb

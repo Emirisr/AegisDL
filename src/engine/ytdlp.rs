@@ -1,0 +1,306 @@
+use crate::config::{DownloadMode, VideoQuality};
+use crate::engine::{ProbedItem, ProbedKind, ProbedMedia};
+use crate::security::integrity::{hardened_command, ToolSuite};
+use crate::security::SecurityError;
+use regex::Regex;
+use serde::Deserialize;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::time::{timeout, Duration};
+
+#[derive(Debug, Clone)]
+pub struct YtdlpProgress {
+    pub percent: f32,
+    pub status_line: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum YtdlpOutcome {
+    Success,
+    UnsupportedSite(String),
+    BlockedChallengeOrDrm(String),
+    Failed(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct YtdlpJson {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    extractor_key: Option<String>,
+    #[serde(default)]
+    webpage_url: Option<String>,
+    #[serde(default)]
+    entries: Option<Vec<YtdlpEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YtdlpEntry {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    webpage_url: Option<String>,
+}
+
+fn progress_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[download\]\s+(\d+(?:\.\d+)?)%").expect("valid pct regex"))
+}
+
+/// Hardened Tier-1 metadata probe via `yt-dlp.exe` (`--no-config --no-exec --no-netrc --`).
+pub async fn probe_ytdlp(
+    tools: &ToolSuite,
+    url: &str,
+    verify_hash: bool,
+) -> Result<Option<ProbedMedia>, SecurityError> {
+    if verify_hash {
+        tools.verify_tool("yt-dlp.exe", &tools.ytdlp)?;
+    }
+
+    let mut cmd = hardened_command(&tools.ytdlp);
+    cmd.args([
+        "--dump-single-json",
+        "--flat-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "--no-config",
+        "--no-exec",
+        "--no-netrc",
+        "--socket-timeout",
+        "15",
+        "--",
+        url,
+    ]);
+
+    let out = match timeout(Duration::from_secs(25), cmd.output()).await {
+        Ok(res) => res?,
+        Err(_) => return Ok(None),
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(msg) = detect_drm_or_bot_gate(&stderr) {
+            return Err(SecurityError::BlockedUrl(msg));
+        }
+        return Ok(None);
+    }
+
+    let Ok(parsed) = serde_json::from_slice::<YtdlpJson>(&out.stdout) else {
+        return Ok(None);
+    };
+
+    let extractor = parsed
+        .extractor_key
+        .unwrap_or_else(|| "yt-dlp".to_string());
+    let title = parsed.title.unwrap_or_else(|| "Detected Media".into());
+
+    let mut items = Vec::new();
+    if let Some(entries) = parsed.entries
+        && !entries.is_empty()
+    {
+        for (i, entry) in entries.into_iter().take(100).enumerate() {
+            if let Some(entry_url) = entry.webpage_url.or(entry.url) {
+                items.push(ProbedItem {
+                    title: entry.title.unwrap_or_else(|| format!("Item #{}", i + 1)),
+                    url: entry_url,
+                    kind: ProbedKind::Video,
+                    ext_hint: Some("mp4".into()),
+                    selected: true,
+                });
+            }
+        }
+    } else {
+        items.push(ProbedItem {
+            title: title.clone(),
+            url: parsed.webpage_url.unwrap_or_else(|| url.to_string()),
+            kind: ProbedKind::Video,
+            ext_hint: Some("mp4".into()),
+            selected: true,
+        });
+    }
+
+    Ok(Some(ProbedMedia {
+        source_url: url.to_string(),
+        title,
+        extractor,
+        items,
+    }))
+}
+
+/// Hardened Tier-1 downloader via `yt-dlp.exe` into `quarantine_raw_dir`.
+/// Enforces `--no-config --no-exec --no-netrc --restrict-filenames --no-part --max-filesize --`.
+pub async fn download_ytdlp<F>(
+    tools: &ToolSuite,
+    url: &str,
+    quarantine_raw_dir: &Path,
+    mode: DownloadMode,
+    quality: VideoQuality,
+    max_file_size_mb: u64,
+    max_playlist_items: usize,
+    verify_hash: bool,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<YtdlpOutcome, SecurityError>
+where
+    F: FnMut(YtdlpProgress),
+{
+    if verify_hash {
+        tools.verify_tool("yt-dlp.exe", &tools.ytdlp)?;
+        tools.verify_tool("ffmpeg.exe", &tools.ffmpeg)?;
+    }
+
+    let format_selector = build_format_selector(mode, quality);
+    let max_size_arg = format!("{max_file_size_mb}M");
+    let playlist_end = max_playlist_items.max(1).to_string();
+
+    let mut cmd = hardened_command(&tools.ytdlp);
+    cmd.args([
+        "--no-config",
+        "--no-exec",
+        "--no-netrc",
+        "--restrict-filenames",
+        "--no-part",
+        "--no-mtime",
+        "--newline",
+        "--progress",
+        "--socket-timeout",
+        "20",
+        "--retries",
+        "3",
+        "--playlist-end",
+        &playlist_end,
+        "--max-filesize",
+        &max_size_arg,
+        "--ffmpeg-location",
+    ])
+    .arg(&tools.tools_dir)
+    .arg("--paths")
+    .arg(quarantine_raw_dir)
+    .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
+
+    match mode {
+        DownloadMode::VideoMp4 => {
+            cmd.args(["--merge-output-format", "mp4"]);
+        }
+        DownloadMode::AudioMp3 => {
+            cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+        }
+        DownloadMode::AudioFlac => {
+            cmd.args(["-x", "--audio-format", "flac"]);
+        }
+        _ => {}
+    }
+
+    // Strict `--` argument terminator prevents any URL from ever being interpreted as a CLI flag!
+    cmd.args(["--", url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(err_stream) = stderr {
+            let mut lines = BufReader::new(err_stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if collected.len() < 4096 {
+                    collected.push_str(&line);
+                    collected.push('\n');
+                }
+            }
+        }
+        collected
+    });
+
+    if let Some(out_stream) = stdout {
+        let mut lines = BufReader::new(out_stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill().await;
+                return Err(SecurityError::QuarantineViolation("Download cancelled".into()));
+            }
+            if let Some(caps) = progress_regex().captures(&line)
+                && let Ok(pct) = caps[1].parse::<f32>()
+            {
+                on_progress(YtdlpProgress {
+                    percent: (pct / 100.0).clamp(0.0, 1.0),
+                    status_line: line.trim().to_string(),
+                });
+            }
+        }
+    }
+
+    let status = child.wait().await?;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SecurityError::QuarantineViolation("Download cancelled".into()));
+    }
+
+    if status.success() {
+        return Ok(YtdlpOutcome::Success);
+    }
+
+    if let Some(msg) = detect_drm_or_bot_gate(&stderr_text) {
+        return Ok(YtdlpOutcome::BlockedChallengeOrDrm(msg));
+    }
+
+    let lower = stderr_text.to_ascii_lowercase();
+    if lower.contains("unsupported url") || lower.contains("no video formats found") {
+        return Ok(YtdlpOutcome::UnsupportedSite(stderr_text.trim().to_string()));
+    }
+
+    Ok(YtdlpOutcome::Failed(
+        stderr_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp failed to download media")
+            .to_string(),
+    ))
+}
+
+fn build_format_selector(mode: DownloadMode, quality: VideoQuality) -> String {
+    match mode {
+        DownloadMode::AudioMp3 | DownloadMode::AudioFlac => "ba/b".to_string(),
+        DownloadMode::VideoMp4 => match quality.max_height() {
+            Some(h) => format!(
+                "bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+            ),
+            None => "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_string(),
+        },
+        _ => match quality.max_height() {
+            Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
+            None => "bv*+ba/b".to_string(),
+        },
+    }
+}
+
+fn detect_drm_or_bot_gate(stderr: &str) -> Option<String> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("drm protected") || lower.contains("is drm") {
+        return Some(
+            "This media is DRM-protected. AegisDL respects DRM and does not attempt to bypass it."
+                .into(),
+        );
+    }
+    if lower.contains("sign in to confirm you're not a bot")
+        || lower.contains("captcha")
+        || lower.contains("cloudflare")
+        || lower.contains("turnstile")
+    {
+        return Some(
+            "Platform returned an anti-bot/CAPTCHA challenge. AegisDL does not bypass CAPTCHA gates."
+                .into(),
+        );
+    }
+    None
+}
