@@ -509,7 +509,7 @@ impl AegisApp {
                 let resp = ui.add_sized(
                     Vec2::new(input_w, ACTION_BTN_SIZE.y),
                     egui::TextEdit::singleline(&mut self.url_input)
-                        .hint_text("Paste any link...")
+                        .hint_text(RichText::new("Paste any link...").color(TEXT_SECONDARY))
                         .margin(Margin::symmetric(12, 9)),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -554,84 +554,89 @@ impl AegisApp {
             );
             let show_playlist = url_looks_like_playlist(&self.url_input);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Format").color(TEXT_MUTED).size(12.0));
-                egui::ComboBox::from_id_salt("mode_combo")
-                    .selected_text(self.mode.label())
-                    .width(CONTROL_COMBO_WIDTH)
-                    .show_ui(ui, |ui| {
-                        for m in DownloadMode::ALL {
-                            if ui.selectable_value(&mut self.mode, m, m.label()).changed() {
-                                self.cfg.default_mode = m;
-                                self.cfg.save();
-                            }
-                        }
-                    });
-
-                if show_quality {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Quality").color(TEXT_MUTED).size(12.0));
-                    egui::ComboBox::from_id_salt("quality_combo")
-                        .selected_text(self.quality.label())
+            let row_h = 30.0_f32;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    aligned_field_label(ui, "Format", row_h);
+                    egui::ComboBox::from_id_salt("mode_combo")
+                        .selected_text(self.mode.label())
                         .width(CONTROL_COMBO_WIDTH)
                         .show_ui(ui, |ui| {
-                            for q in VideoQuality::ALL {
-                                if ui
-                                    .selectable_value(&mut self.quality, q, q.label())
-                                    .changed()
-                                {
-                                    self.cfg.default_quality = q;
+                            for m in DownloadMode::ALL {
+                                if ui.selectable_value(&mut self.mode, m, m.label()).changed() {
+                                    self.cfg.default_mode = m;
                                     self.cfg.save();
                                 }
                             }
                         });
-                }
 
-                // Contextual Playlist selector — appears ONLY when pasted URL is actually a playlist!
-                if show_playlist {
-                    let has_vid = url_has_specific_video_id(&self.url_input);
-                    if !has_vid && self.playlist_scope == PlaylistScope::ThisVideo {
-                        self.playlist_scope = PlaylistScope::FullPlaylist;
-                    }
-                    let scopes: &[PlaylistScope] = if has_vid {
-                        &[
-                            PlaylistScope::FullPlaylist,
-                            PlaylistScope::SelectItems,
-                            PlaylistScope::ThisVideo,
-                        ]
-                    } else {
-                        &[PlaylistScope::FullPlaylist, PlaylistScope::SelectItems]
-                    };
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Playlist").color(TEXT_MUTED).size(12.0));
-                    egui::ComboBox::from_id_salt("playlist_combo")
-                        .selected_text(self.playlist_scope.label())
-                        .width(126.0)
-                        .show_ui(ui, |ui| {
-                            for &p in scopes {
-                                if ui
-                                    .selectable_value(&mut self.playlist_scope, p, p.label())
-                                    .changed()
-                                {
-                                    self.cfg.default_playlist_scope = p;
-                                    self.cfg.save();
+                    if show_quality {
+                        ui.add_space(12.0);
+                        aligned_field_label(ui, "Quality", row_h);
+                        egui::ComboBox::from_id_salt("quality_combo")
+                            .selected_text(self.quality.label())
+                            .width(CONTROL_COMBO_WIDTH)
+                            .show_ui(ui, |ui| {
+                                for q in VideoQuality::ALL {
+                                    if ui
+                                        .selectable_value(&mut self.quality, q, q.label())
+                                        .changed()
+                                    {
+                                        self.cfg.default_quality = q;
+                                        self.cfg.save();
+                                    }
                                 }
-                            }
-                        });
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized(Vec2::new(ACTION_BTN_SIZE.x, 28.0), egui::Button::new("Folder"))
-                        .on_hover_text(self.cfg.output_dir.display().to_string())
-                        .clicked()
-                    {
-                        let _ = std::fs::create_dir_all(&self.cfg.output_dir);
-                        let _ = open::that(&self.cfg.output_dir);
+                            });
                     }
-                });
-            });
+
+                    // Contextual Playlist selector — appears ONLY when pasted URL is actually a playlist!
+                    if show_playlist {
+                        let has_vid = url_has_specific_video_id(&self.url_input);
+                        if !has_vid && self.playlist_scope == PlaylistScope::ThisVideo {
+                            self.playlist_scope = PlaylistScope::FullPlaylist;
+                        }
+                        let scopes: &[PlaylistScope] = if has_vid {
+                            &[
+                                PlaylistScope::FullPlaylist,
+                                PlaylistScope::SelectItems,
+                                PlaylistScope::ThisVideo,
+                            ]
+                        } else {
+                            &[PlaylistScope::FullPlaylist, PlaylistScope::SelectItems]
+                        };
+
+                        ui.add_space(12.0);
+                        aligned_field_label(ui, "Playlist", row_h);
+                        egui::ComboBox::from_id_salt("playlist_combo")
+                            .selected_text(self.playlist_scope.label())
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                for &p in scopes {
+                                    if ui
+                                        .selectable_value(&mut self.playlist_scope, p, p.label())
+                                        .changed()
+                                    {
+                                        self.cfg.default_playlist_scope = p;
+                                        self.cfg.save();
+                                    }
+                                }
+                            });
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(Vec2::new(ACTION_BTN_SIZE.x, row_h), egui::Button::new("Folder"))
+                            .on_hover_text(self.cfg.output_dir.display().to_string())
+                            .clicked()
+                        {
+                            let _ = std::fs::create_dir_all(&self.cfg.output_dir);
+                            let _ = open::that(&self.cfg.output_dir);
+                        }
+                    });
+                },
+            );
         });
 
         // Live activity indicator while fetching playlist / webpage entries
@@ -687,7 +692,10 @@ impl AegisApp {
                 ui.add_sized(
                     Vec2::new(ui.available_width(), 30.0),
                     egui::TextEdit::singleline(&mut self.picker_search)
-                        .hint_text("Filter by title or episode number...")
+                        .hint_text(
+                            RichText::new("Filter by title or episode number...")
+                                .color(TEXT_SECONDARY),
+                        )
                         .margin(Margin::symmetric(10, 5)),
                 );
 
@@ -1248,81 +1256,98 @@ impl AegisApp {
             ui.label(RichText::new("Storage").strong().size(14.0));
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Output Folder").color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(self.cfg.output_dir.display().to_string())
-                        .monospace()
-                        .size(12.0)
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized(Vec2::new(96.0, 28.0), egui::Button::new("Change"))
-                        .clicked()
-                        && let Some(folder) = rfd::FileDialog::new()
-                            .set_directory(&self.cfg.output_dir)
-                            .pick_folder()
-                    {
-                        self.cfg.output_dir = folder;
-                        self.cfg.save();
-                    }
-                });
-            });
+            let setting_h = 30.0_f32;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), setting_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    aligned_field_label(ui, "Output Folder", setting_h);
+                    ui.label(
+                        RichText::new(self.cfg.output_dir.display().to_string())
+                            .monospace()
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(Vec2::new(96.0, setting_h), egui::Button::new("Change"))
+                            .clicked()
+                            && let Some(folder) = rfd::FileDialog::new()
+                                .set_directory(&self.cfg.output_dir)
+                                .pick_folder()
+                        {
+                            self.cfg.output_dir = folder;
+                            self.cfg.save();
+                        }
+                    });
+                },
+            );
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Max File Size (MB)").color(TEXT_SECONDARY));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.cfg.max_file_size_mb)
-                            .range(0..=1_048_576)
-                            .speed(128),
-                    )
-                    .changed()
-                {
-                    self.cfg.save();
-                }
-                let size_hint = if self.cfg.max_file_size_mb == 0 {
-                    "Unlimited".to_string()
-                } else {
-                    format!("{:.1} GB", self.cfg.max_file_size_mb as f64 / 1024.0)
-                };
-                ui.label(RichText::new(size_hint).size(12.0).color(TEXT_MUTED));
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), setting_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    aligned_field_label(ui, "Max File Size (MB)", setting_h);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.max_file_size_mb)
+                                .range(0..=1_048_576)
+                                .speed(128),
+                        )
+                        .changed()
+                    {
+                        self.cfg.save();
+                    }
+                    let size_hint = if self.cfg.max_file_size_mb == 0 {
+                        "Unlimited".to_string()
+                    } else {
+                        format!("{:.1} GB", self.cfg.max_file_size_mb as f64 / 1024.0)
+                    };
+                    aligned_field_label(ui, &size_hint, setting_h);
+                },
+            );
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Max Playlist Items").color(TEXT_SECONDARY));
-                if ui
-                    .add(egui::DragValue::new(&mut self.cfg.max_gallery_items).range(0..=5000))
-                    .changed()
-                {
-                    self.cfg.save();
-                }
-                let hint = if self.cfg.max_gallery_items == 0 {
-                    "Unlimited".to_string()
-                } else {
-                    format!("{} items", self.cfg.max_gallery_items)
-                };
-                ui.label(RichText::new(hint).size(12.0).color(TEXT_MUTED));
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), setting_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    aligned_field_label(ui, "Max Playlist Items", setting_h);
+                    if ui
+                        .add(egui::DragValue::new(&mut self.cfg.max_gallery_items).range(0..=5000))
+                        .changed()
+                    {
+                        self.cfg.save();
+                    }
+                    let hint = if self.cfg.max_gallery_items == 0 {
+                        "Unlimited".to_string()
+                    } else {
+                        format!("{} items", self.cfg.max_gallery_items)
+                    };
+                    aligned_field_label(ui, &hint, setting_h);
+                },
+            );
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Parallel Downloads").color(TEXT_SECONDARY));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.cfg.max_parallel_downloads).range(1..=8),
-                    )
-                    .changed()
-                {
-                    self.cfg.save();
-                }
-                ui.label(
-                    RichText::new(format!("{} concurrent", self.cfg.max_parallel_downloads))
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                );
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), setting_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    aligned_field_label(ui, "Parallel Downloads", setting_h);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.max_parallel_downloads).range(1..=8),
+                        )
+                        .changed()
+                    {
+                        self.cfg.save();
+                    }
+                    aligned_field_label(
+                        ui,
+                        &format!("{} concurrent", self.cfg.max_parallel_downloads),
+                        setting_h,
+                    );
+                },
+            );
         });
 
         ui.add_space(12.0);
@@ -1865,6 +1890,24 @@ fn sliding_segmented_tabs(ctx: &egui::Context, ui: &mut egui::Ui, active: &mut A
                 right_col,
             );
         });
+}
+
+/// Paints a secondary field label using the exact proportional 13px font and mathematical vertical
+/// center of adjacent buttons/dropdowns/inputs so baseline alignment is pixel-perfect!
+fn aligned_field_label(ui: &mut egui::Ui, text: &str, row_height: f32) {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), TEXT_SECONDARY);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x, row_height), egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.min.x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        TEXT_SECONDARY,
+    );
 }
 
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
