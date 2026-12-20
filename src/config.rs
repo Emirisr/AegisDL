@@ -109,10 +109,16 @@ pub struct AppConfig {
     pub default_quality: VideoQuality,
     #[serde(default = "default_playlist_scope")]
     pub default_playlist_scope: PlaylistScope,
+    #[serde(default = "default_parallel_downloads")]
+    pub max_parallel_downloads: usize,
 }
 
 fn default_playlist_scope() -> PlaylistScope {
     PlaylistScope::FullPlaylist
+}
+
+fn default_parallel_downloads() -> usize {
+    3
 }
 
 impl Default for AppConfig {
@@ -131,6 +137,7 @@ impl Default for AppConfig {
             default_mode: DownloadMode::AutoBest,
             default_quality: VideoQuality::Best,
             default_playlist_scope: PlaylistScope::FullPlaylist,
+            max_parallel_downloads: 3,
         }
     }
 }

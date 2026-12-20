@@ -118,6 +118,15 @@ pub struct ReleasedFile {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveSlotView {
+    pub slot_num: usize,
+    pub title: String,
+    pub detail: String,
+    pub progress: f32,
+    pub indeterminate: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DownloadJobView {
@@ -132,6 +141,7 @@ pub struct DownloadJobView {
     pub audit: SecurityAudit,
     pub released_files: Vec<ReleasedFile>,
     pub output_folder: Option<PathBuf>,
+    pub active_slots: Vec<ActiveSlotView>,
     pub created_at: DateTime<Local>,
     pub expanded: bool,
 }
@@ -156,6 +166,20 @@ pub enum EngineEvent {
         progress: f32,
         detail: String,
         gates: GateStrip,
+    },
+    SlotUpdated {
+        id: u64,
+        slot_num: usize,
+        title: String,
+        detail: String,
+        progress: f32,
+        indeterminate: bool,
+    },
+    SlotFinished {
+        id: u64,
+        slot_num: usize,
+        done_count: usize,
+        total_count: usize,
     },
     JobFinished {
         id: u64,
@@ -511,12 +535,22 @@ async fn run_streaming_playlist_job(
         return;
     }
 
-    let concurrency = 3usize.min(total.max(1));
+    let concurrency = cfg.max_parallel_downloads.clamp(1, 8).min(total.max(1));
+    let aria2_conns = (16usize / concurrency).clamp(4, 12);
     audit.record(
         "Playlist Mode",
         true,
         format!("Streaming {total} items ({concurrency}x parallel) into '{folder_name}'"),
     );
+
+    let _ = tx.send(EngineEvent::JobUpdated {
+        id: req.id,
+        status: JobStatus::Downloading,
+        progress: 0.0,
+        detail: format!("0 / {total} completed · {folder_name}"),
+        gates: gates.clone(),
+    });
+    repaint();
 
     let sem = Arc::new(Semaphore::new(concurrency));
     let done_count = Arc::new(AtomicUsize::new(0));
@@ -549,6 +583,7 @@ async fn run_streaming_playlist_job(
         let req_quality = req.quality;
         let parent_url = parent_url.to_string();
         let playlist_dir = playlist_dir.clone();
+        let folder_name_cloned = folder_name.clone();
         let cfg = cfg.clone();
         let suite = suite.clone();
         let cancel = cancel.clone();
@@ -568,28 +603,51 @@ async fn run_streaming_playlist_job(
             if playlist_track_already_exists(&playlist_dir, &prefix) {
                 skipped_existing.fetch_add(1, Ordering::Relaxed);
                 let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx.send(EngineEvent::SlotFinished {
+                    id: req_id,
+                    slot_num: num,
+                    done_count: finished,
+                    total_count: total,
+                });
                 let g = shared_gates.lock().await.clone();
                 let _ = tx.send(EngineEvent::JobUpdated {
                     id: req_id,
                     status: JobStatus::Downloading,
                     progress: (finished as f32 / total as f32).clamp(0.0, 1.0),
-                    detail: format!("[{finished}/{total}] Already saved — skipped: {}", item.title),
+                    detail: format!("{finished} / {total} completed · {folder_name_cloned}"),
                     gates: g,
                 });
                 repaint();
                 return;
             }
 
+            let _ = tx.send(EngineEvent::SlotUpdated {
+                id: req_id,
+                slot_num: num,
+                title: item.title.clone(),
+                detail: "Preparing...".into(),
+                progress: 0.0,
+                indeterminate: true,
+            });
+            repaint();
+
             let valid_item_url = match validate_url_with_dns(&item.url).await {
                 Ok(u) => u,
                 Err(e) => {
                     failed_items.fetch_add(1, Ordering::Relaxed);
-                    done_count.fetch_add(1, Ordering::Relaxed);
+                    let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                     shared_audit.lock().await.record(
                         "Gate 1 · Item Blocked",
                         false,
                         format!("[{num}/{total}] {}: {e}", item.title),
                     );
+                    let _ = tx.send(EngineEvent::SlotFinished {
+                        id: req_id,
+                        slot_num: num,
+                        done_count: finished,
+                        total_count: total,
+                    });
+                    repaint();
                     return;
                 }
             };
@@ -601,11 +659,18 @@ async fn run_streaming_playlist_job(
                 }
                 Err(e) => {
                     failed_items.fetch_add(1, Ordering::Relaxed);
-                    done_count.fetch_add(1, Ordering::Relaxed);
+                    let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                     shared_audit
                         .lock()
                         .await
                         .record("Gate 5 · Sandbox", false, format!("[{num}/{total}] {e}"));
+                    let _ = tx.send(EngineEvent::SlotFinished {
+                        id: req_id,
+                        slot_num: num,
+                        done_count: finished,
+                        total_count: total,
+                    });
+                    repaint();
                     return;
                 }
             };
@@ -622,26 +687,17 @@ async fn run_streaming_playlist_job(
                     cfg.max_file_size_mb,
                     1,
                     true,
+                    aria2_conns,
                     false, // tools already SHA-256 verified at job start!
                     &cancel,
                     |p| {
-                        let finished = done_count.load(Ordering::Relaxed);
-                        let frac = ((finished as f32) + p.percent * 0.85) / (total as f32);
-                        let g = GateStrip {
-                            url_ssrf: GateState::Passed,
-                            integrity: GateState::Passed,
-                            quarantine: GateState::Passed,
-                            ..Default::default()
-                        };
-                        let _ = tx.send(EngineEvent::JobUpdated {
+                        let _ = tx.send(EngineEvent::SlotUpdated {
                             id: req_id,
-                            status: JobStatus::Downloading,
-                            progress: frac.clamp(0.0, 0.99),
-                            detail: format!(
-                                "[{finished}/{total} done · #{num}] {} · {}",
-                                item.title, p.status_line
-                            ),
-                            gates: g,
+                            slot_num: num,
+                            title: item.title.clone(),
+                            detail: p.status_line,
+                            progress: (p.percent * 0.85).clamp(0.0, 0.85),
+                            indeterminate: false,
                         });
                         repaint();
                     },
@@ -663,29 +719,22 @@ async fn run_streaming_playlist_job(
                     max_bytes,
                     &cancel,
                     |dp| {
-                        let finished = done_count.load(Ordering::Relaxed);
                         let frac = dp
                             .total_bytes
                             .filter(|&t| t > 0)
                             .map(|t| dp.downloaded_bytes as f32 / t as f32)
                             .unwrap_or(0.5);
-                        let overall = ((finished as f32) + frac * 0.85) / (total as f32);
-                        let g = GateStrip {
-                            url_ssrf: GateState::Passed,
-                            integrity: GateState::Passed,
-                            quarantine: GateState::Passed,
-                            ..Default::default()
-                        };
-                        let _ = tx.send(EngineEvent::JobUpdated {
+                        let _ = tx.send(EngineEvent::SlotUpdated {
                             id: req_id,
-                            status: JobStatus::Downloading,
-                            progress: overall.clamp(0.0, 0.99),
+                            slot_num: num,
+                            title: item.title.clone(),
                             detail: format!(
-                                "[{finished}/{total} done · #{num}] {} · {:.1} MB",
-                                item.title,
-                                dp.downloaded_bytes as f64 / (1024.0 * 1024.0)
+                                "{:.1} MB ({:.1} MB/s)",
+                                dp.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                dp.speed_bps / (1024.0 * 1024.0)
                             ),
-                            gates: g,
+                            progress: (frac * 0.85).clamp(0.0, 0.85),
+                            indeterminate: false,
                         });
                         repaint();
                     },
@@ -697,28 +746,48 @@ async fn run_streaming_playlist_job(
             if let Err(e) = item_fetch {
                 if !cancel.load(Ordering::Relaxed) {
                     failed_items.fetch_add(1, Ordering::Relaxed);
-                    done_count.fetch_add(1, Ordering::Relaxed);
+                    let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                     shared_audit.lock().await.record(
                         "Playlist Item Skipped",
                         false,
                         format!("[{num}/{total}] {}: {e}", item.title),
                     );
+                    let _ = tx.send(EngineEvent::SlotFinished {
+                        id: req_id,
+                        slot_num: num,
+                        done_count: finished,
+                        total_count: total,
+                    });
+                    repaint();
                 }
                 return;
             }
 
             let Ok(raw_files) = quarantine.collect_raw_files(max_bytes) else {
                 failed_items.fetch_add(1, Ordering::Relaxed);
-                done_count.fetch_add(1, Ordering::Relaxed);
+                let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx.send(EngineEvent::SlotFinished {
+                    id: req_id,
+                    slot_num: num,
+                    done_count: finished,
+                    total_count: total,
+                });
+                repaint();
                 return;
             };
             if raw_files.is_empty() {
                 failed_items.fetch_add(1, Ordering::Relaxed);
-                done_count.fetch_add(1, Ordering::Relaxed);
+                let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx.send(EngineEvent::SlotFinished {
+                    id: req_id,
+                    slot_num: num,
+                    done_count: finished,
+                    total_count: total,
+                });
+                repaint();
                 return;
             }
 
-            // Skip redundant per-episode 350 MB tool re-hashing (already verified at job start!)
             let mut ep_cfg = cfg.clone();
             ep_cfg.verify_tool_hashes = false;
             let mut local_gates = GateStrip {
@@ -740,14 +809,14 @@ async fn run_streaming_playlist_job(
                 &cancel,
                 &mut local_gates,
                 &mut item_audit,
-                |st, _sub, msg, g| {
-                    let finished = done_count.load(Ordering::Relaxed);
-                    let _ = tx.send(EngineEvent::JobUpdated {
+                |_st, sub_pct, msg, _g| {
+                    let _ = tx.send(EngineEvent::SlotUpdated {
                         id: req_id,
-                        status: st,
-                        progress: ((finished as f32 + 0.9) / total as f32).clamp(0.0, 0.99),
-                        detail: format!("[{finished}/{total} done · #{num}] {msg}"),
-                        gates: g.clone(),
+                        slot_num: num,
+                        title: item.title.clone(),
+                        detail: msg,
+                        progress: (0.85 + sub_pct * 0.15).clamp(0.85, 0.99),
+                        indeterminate: true,
                     });
                     repaint();
                 },
@@ -758,24 +827,37 @@ async fn run_streaming_playlist_job(
                     released_all.lock().await.append(&mut rel);
                     *shared_gates.lock().await = local_gates;
                     let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx.send(EngineEvent::SlotFinished {
+                        id: req_id,
+                        slot_num: num,
+                        done_count: finished,
+                        total_count: total,
+                    });
                     let g = shared_gates.lock().await.clone();
                     let _ = tx.send(EngineEvent::JobUpdated {
                         id: req_id,
                         status: JobStatus::Downloading,
                         progress: (finished as f32 / total as f32).clamp(0.0, 0.99),
-                        detail: format!("[{finished}/{total}] Saved: {}", item.title),
+                        detail: format!("{finished} / {total} completed · {folder_name_cloned}"),
                         gates: g,
                     });
                     repaint();
                 }
                 Err((_, msg)) => {
                     failed_items.fetch_add(1, Ordering::Relaxed);
-                    done_count.fetch_add(1, Ordering::Relaxed);
+                    let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                     shared_audit.lock().await.record(
                         "Playlist Item Blocked",
                         false,
                         format!("[{num}/{total}] {}: {msg}", item.title),
                     );
+                    let _ = tx.send(EngineEvent::SlotFinished {
+                        id: req_id,
+                        slot_num: num,
+                        done_count: finished,
+                        total_count: total,
+                    });
+                    repaint();
                 }
             }
         });
@@ -1097,6 +1179,7 @@ where
                     cfg.max_file_size_mb,
                     1,
                     true,
+                    12,
                     cfg.verify_tool_hashes,
                     cancel,
                     |p| on_progress(p.percent, p.status_line),
@@ -1196,6 +1279,7 @@ where
         cfg.max_file_size_mb,
         cfg.max_gallery_items,
         single_only,
+        12,
         cfg.verify_tool_hashes,
         cancel,
         |p| on_progress(p.percent, p.status_line),
@@ -1303,6 +1387,7 @@ where
                 cfg.max_file_size_mb,
                 1,
                 true,
+                12,
                 cfg.verify_tool_hashes,
                 cancel,
                 |p| on_progress(base_pct, format!("[{}/{}] {}", idx + 1, total, p.status_line)),

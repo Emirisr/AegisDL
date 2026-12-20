@@ -179,6 +179,7 @@ pub async fn download_ytdlp<F>(
     max_file_size_mb: u64,
     max_playlist_items: usize,
     single_item_only: bool,
+    aria2_connections: usize,
     verify_hash: bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: F,
@@ -195,6 +196,7 @@ where
     }
 
     let format_selector = build_format_selector(mode, quality);
+    let conns = aria2_connections.clamp(4, 12);
 
     let mut cmd = hardened_command(&tools.ytdlp);
     cmd.args([
@@ -206,11 +208,13 @@ where
         "--newline",
         "--progress",
         "--concurrent-fragments",
-        "16",
+        "12",
         "--socket-timeout",
-        "20",
+        "15",
         "--retries",
-        "3",
+        "5",
+        "--fragment-retries",
+        "5",
         "--ffmpeg-location",
     ])
     .arg(&tools.tools_dir)
@@ -218,12 +222,19 @@ where
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
 
-    // 16-connection parallel downloader via SHA-256 verified aria2c.exe (maximizes line throughput!)
+    // Prefer universally playable H.264/AAC (or VP9 for 4K) so Windows Media Player ALWAYS shows video!
+    if matches!(mode, DownloadMode::AutoBest | DownloadMode::VideoMp4) {
+        cmd.args(["-S", "res,vcodec:h264,acodec:m4a"]);
+    }
+
+    // Anti-stall parallel downloader via SHA-256 verified aria2c.exe (NO HTTP pipelining, 10s dead-socket recovery!)
     if let Some(ref a2) = tools.aria2c {
-        cmd.arg("--downloader").arg(a2).args([
-            "--downloader-args",
-            "aria2c:--no-conf=true -x 16 -s 16 -k 1M --file-allocation=none --enable-http-pipelining=true --optimize-concurrent-downloads=true --max-tries=5 --retry-wait=1 --summary-interval=1 --console-log-level=warn",
-        ]);
+        let dl_args = format!(
+            "aria2c:--no-conf=true -x {conns} -s {conns} -k 2M --file-allocation=none --timeout=10 --connect-timeout=10 --lowest-speed-limit=80K --max-tries=8 --retry-wait=1 --summary-interval=1 --console-log-level=warn"
+        );
+        cmd.arg("--downloader")
+            .arg(a2)
+            .args(["--downloader-args", &dl_args]);
     }
 
     if let Some(js_rt) = locate_js_runtime(&tools.tools_dir) {
@@ -339,16 +350,18 @@ where
 
 fn build_format_selector(mode: DownloadMode, quality: VideoQuality) -> String {
     match mode {
-        DownloadMode::AudioMp3 | DownloadMode::AudioFlac => "ba/b".to_string(),
+        DownloadMode::AudioMp3 | DownloadMode::AudioFlac => "ba[acodec^=mp4a]/ba/b".to_string(),
         DownloadMode::VideoMp4 => match quality.max_height() {
             Some(h) => format!(
-                "bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+                "bv*[vcodec^=avc1][height<={h}]+ba[acodec^=mp4a]/bv*[vcodec!^=av01][height<={h}]+ba[acodec^=mp4a]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
             ),
-            None => "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_string(),
+            None => "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*[vcodec!^=av01]+ba[acodec^=mp4a]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
         },
         _ => match quality.max_height() {
-            Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
-            None => "bv*+ba/b".to_string(),
+            Some(h) => format!(
+                "bv*[vcodec!^=av01][height<={h}]+ba[acodec^=mp4a]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+            ),
+            None => "bv*[vcodec!^=av01]+ba[acodec^=mp4a]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
         },
     }
 }

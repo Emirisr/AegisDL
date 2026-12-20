@@ -3,7 +3,8 @@ pub mod theme;
 use crate::config::{AppConfig, DownloadMode, PlaylistScope, VideoQuality};
 use crate::engine::{
     analyze_url, execute_download_job, url_has_specific_video_id, url_looks_like_playlist,
-    DownloadJobView, EngineEvent, GateState, GateStrip, JobRequest, JobStatus, ProbedMedia,
+    ActiveSlotView, DownloadJobView, EngineEvent, GateState, GateStrip, JobRequest, JobStatus,
+    ProbedMedia,
 };
 use crate::security::defender::locate_mpcmdrun;
 use crate::security::integrity::ToolSuite;
@@ -147,6 +148,47 @@ impl AegisApp {
                         job.gates = gates;
                     }
                 }
+                EngineEvent::SlotUpdated {
+                    id,
+                    slot_num,
+                    title,
+                    detail,
+                    progress,
+                    indeterminate,
+                } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        if let Some(slot) =
+                            job.active_slots.iter_mut().find(|s| s.slot_num == slot_num)
+                        {
+                            slot.title = title;
+                            slot.detail = detail;
+                            slot.progress = progress;
+                            slot.indeterminate = indeterminate;
+                        } else {
+                            job.active_slots.push(ActiveSlotView {
+                                slot_num,
+                                title,
+                                detail,
+                                progress,
+                                indeterminate,
+                            });
+                            job.active_slots.sort_by_key(|s| s.slot_num);
+                        }
+                    }
+                }
+                EngineEvent::SlotFinished {
+                    id,
+                    slot_num,
+                    done_count,
+                    total_count,
+                } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        job.active_slots.retain(|s| s.slot_num != slot_num);
+                        if total_count > 0 {
+                            job.progress = (done_count as f32 / total_count as f32).clamp(0.0, 0.99);
+                        }
+                    }
+                }
                 EngineEvent::JobFinished {
                     id,
                     status,
@@ -169,6 +211,7 @@ impl AegisApp {
                         job.audit = audit;
                         job.released_files = released_files;
                         job.output_folder = output_folder;
+                        job.active_slots.clear();
                         if matches!(status, JobStatus::Blocked) {
                             job.expanded = true;
                         }
@@ -243,6 +286,7 @@ impl AegisApp {
                 audit: SecurityAudit::default(),
                 released_files: Vec::new(),
                 output_folder: None,
+                active_slots: Vec::new(),
                 created_at: Local::now(),
                 expanded: false,
             },
@@ -550,6 +594,23 @@ impl AegisApp {
             });
         });
 
+        // Live activity indicator while fetching playlist / webpage entries
+        if self.inspecting {
+            ui.add_space(12.0);
+            full_width_card(ui, BG_SURFACE, BORDER_SUBTLE, 10, 12, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Loading media entries...")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_bouncing_dots(ctx, ui);
+                    });
+                });
+            });
+        }
+
         // Inline error from automatic webpage inspection
         if let Some(ref err) = self.inspect_error {
             ui.add_space(12.0);
@@ -826,29 +887,117 @@ impl AegisApp {
                 });
 
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(&job.detail)
-                        .size(12.0)
-                        .color(match job.status {
-                            JobStatus::Blocked => DANGER_TEXT,
-                            JobStatus::Failed => WARN_TEXT,
-                            _ => TEXT_SECONDARY,
-                        }),
-                );
-
-                if !matches!(
+                let is_active = !matches!(
                     job.status,
                     JobStatus::Completed
                         | JobStatus::Blocked
                         | JobStatus::Failed
                         | JobStatus::Cancelled
-                ) {
+                );
+                let is_indeterminate = matches!(
+                    job.status,
+                    JobStatus::Queued
+                        | JobStatus::Verifying
+                        | JobStatus::Sanitizing
+                        | JobStatus::Scanning
+                );
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&job.detail)
+                            .size(12.0)
+                            .color(match job.status {
+                                JobStatus::Blocked => DANGER_TEXT,
+                                JobStatus::Failed => WARN_TEXT,
+                                _ => TEXT_SECONDARY,
+                            }),
+                    );
+                    if is_indeterminate {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw_bouncing_dots(ctx, ui);
+                        });
+                    }
+                });
+
+                if is_active {
                     ui.add_space(6.0);
                     ui.add(
                         egui::ProgressBar::new(job.progress.clamp(0.0, 1.0))
                             .desired_height(3.0)
                             .fill(PROGRESS_FILL),
                     );
+                }
+
+                // Dynamic animated multi-bar parallel slots (smoothly expands down & collapses up!)
+                let target_slots_h = if job.active_slots.is_empty() {
+                    0.0_f32
+                } else {
+                    8.0 + (job.active_slots.len() as f32) * 44.0
+                };
+                let anim_slots_h = ctx.animate_value_with_time(
+                    egui::Id::new(("job_slots_expand", job.id)),
+                    target_slots_h,
+                    0.22,
+                );
+                if anim_slots_h > 0.5 {
+                    let avail_w = ui.available_width();
+                    let (clip_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(avail_w, anim_slots_h),
+                        egui::Sense::hover(),
+                    );
+                    let mut child_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(clip_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child_ui.set_clip_rect(clip_rect);
+                    child_ui.add_space(8.0);
+                    for slot in &job.active_slots {
+                        let inner_w = (avail_w - 20.0).max(120.0);
+                        Frame::NONE
+                            .fill(egui::Color32::from_rgb(0x16, 0x16, 0x1B))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(&mut child_ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("#{:03}", slot.slot_num))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(truncate_str(&slot.title, 44))
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if slot.indeterminate {
+                                                draw_bouncing_dots(ctx, ui);
+                                                ui.add_space(4.0);
+                                            }
+                                            ui.label(
+                                                RichText::new(truncate_str(&slot.detail, 34))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::ProgressBar::new(slot.progress.clamp(0.0, 1.0))
+                                        .desired_height(2.5)
+                                        .fill(PROGRESS_FILL),
+                                );
+                            });
+                        child_ui.add_space(4.0);
+                    }
                 }
 
                 if job.expanded {
@@ -1026,6 +1175,23 @@ impl AegisApp {
                 };
                 ui.label(RichText::new(hint).size(12.0).color(TEXT_MUTED));
             });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Parallel Downloads").color(TEXT_SECONDARY));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.cfg.max_parallel_downloads).range(1..=8),
+                    )
+                    .changed()
+                {
+                    self.cfg.save();
+                }
+                ui.label(
+                    RichText::new(format!("{} concurrent", self.cfg.max_parallel_downloads))
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            });
         });
 
         ui.add_space(12.0);
@@ -1163,6 +1329,26 @@ fn is_direct_download_candidate(url: &str) -> bool {
     ]
     .iter()
     .any(|host| lower.contains(host))
+}
+
+fn draw_bouncing_dots(ctx: &egui::Context, ui: &mut egui::Ui) {
+    let time = ctx.input(|i| i.time);
+    ctx.request_repaint();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 14.0), egui::Sense::hover());
+    let base_y = rect.center().y + 1.0;
+    for idx in 0..3 {
+        let phase = time * 5.4 - (idx as f64) * 0.85;
+        let lift = (phase.sin().max(0.0) as f32) * 3.0;
+        let alpha_t = (phase.sin() * 0.5 + 0.5) as f32;
+        let col = lerp_color(
+            egui::Color32::from_rgb(0x5A, 0x5A, 0x64),
+            egui::Color32::from_rgb(0xB4, 0xB4, 0xBE),
+            alpha_t,
+        );
+        let cx = rect.min.x + 4.0 + (idx as f32) * 8.5;
+        ui.painter()
+            .circle_filled(egui::pos2(cx, base_y - lift), 2.1, col);
+    }
 }
 
 fn primary_action_button(
