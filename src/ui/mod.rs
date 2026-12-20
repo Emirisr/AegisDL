@@ -304,30 +304,9 @@ impl eframe::App for AegisApp {
                             .color(TEXT_PRIMARY),
                     );
 
-                    // Quiet right-aligned segmented pill navigation (zero borders on tabs)
+                    // Smooth sliding segmented pill navigation (Apple / Linear / Vercel micro-interaction)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        Frame::NONE
-                            .fill(BG_SURFACE)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(3))
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    segmented_tab(
-                                        ui,
-                                        "Settings",
-                                        self.tab == ActiveTab::Settings,
-                                        || self.tab = ActiveTab::Settings,
-                                    );
-                                    segmented_tab(
-                                        ui,
-                                        "Downloads",
-                                        self.tab == ActiveTab::Downloads,
-                                        || self.tab = ActiveTab::Downloads,
-                                    );
-                                });
-                            });
+                        sliding_segmented_tabs(ctx, ui, &mut self.tab);
                     });
                 });
             });
@@ -1067,23 +1046,93 @@ fn surface_frame(fill: egui::Color32, border: egui::Color32, radius: u8, margin:
         .inner_margin(Margin::same(margin))
 }
 
-fn segmented_tab(ui: &mut egui::Ui, label: &str, active: bool, on_click: impl FnOnce()) {
-    let btn = if active {
-        egui::Button::new(RichText::new(label).size(12.5).color(TEXT_PRIMARY))
-            .fill(BG_HOVER)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(NAV_TAB_SIZE)
-    } else {
-        egui::Button::new(RichText::new(label).size(12.5).color(TEXT_SECONDARY))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(NAV_TAB_SIZE)
-    };
-    if ui.add(btn).clicked() {
-        on_click();
-    }
+fn sliding_segmented_tabs(ctx: &egui::Context, ui: &mut egui::Ui, active: &mut ActiveTab) {
+    let gap = 2.0_f32;
+    let total_size = Vec2::new(NAV_TAB_SIZE.x * 2.0 + gap, NAV_TAB_SIZE.y);
+
+    Frame::NONE
+        .fill(BG_SURFACE)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .show(ui, |ui| {
+            let (outer_rect, _) = ui.allocate_exact_size(total_size, egui::Sense::hover());
+
+            let left_rect = egui::Rect::from_min_size(outer_rect.min, NAV_TAB_SIZE);
+            let right_rect = egui::Rect::from_min_size(
+                egui::pos2(outer_rect.min.x + NAV_TAB_SIZE.x + gap, outer_rect.min.y),
+                NAV_TAB_SIZE,
+            );
+
+            let left_resp = ui
+                .interact(left_rect, ui.id().with("nav_downloads"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let right_resp = ui
+                .interact(right_rect, ui.id().with("nav_settings"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            if left_resp.clicked() {
+                *active = ActiveTab::Downloads;
+            }
+            if right_resp.clicked() {
+                *active = ActiveTab::Settings;
+            }
+
+            let target = match *active {
+                ActiveTab::Downloads => 0.0_f32,
+                ActiveTab::Settings => 1.0_f32,
+            };
+            let t = ctx.animate_value_with_time(egui::Id::new("aegis_nav_pill_slide"), target, 0.18);
+
+            // Smoothly gliding active indicator pill
+            let pill_x = left_rect.min.x + (right_rect.min.x - left_rect.min.x) * t;
+            let pill_rect = egui::Rect::from_min_size(egui::pos2(pill_x, left_rect.min.y), NAV_TAB_SIZE);
+            ui.painter().rect(
+                pill_rect,
+                CornerRadius::same(6),
+                BG_HOVER,
+                Stroke::new(1.0_f32, egui::Color32::from_rgb(0x2C, 0x2C, 0x33)),
+                egui::StrokeKind::Inside,
+            );
+
+            let left_col = if left_resp.hovered() && t > 0.5 {
+                TEXT_PRIMARY
+            } else {
+                lerp_color(TEXT_PRIMARY, TEXT_SECONDARY, t)
+            };
+            let right_col = if right_resp.hovered() && t < 0.5 {
+                TEXT_PRIMARY
+            } else {
+                lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, t)
+            };
+
+            let font = egui::FontId::proportional(12.5);
+            ui.painter().text(
+                left_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Downloads",
+                font.clone(),
+                left_col,
+            );
+            ui.painter().text(
+                right_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Settings",
+                font,
+                right_col,
+            );
+        });
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    egui::Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
 }
 
 fn quiet_tag(ui: &mut egui::Ui, text: &str) {
