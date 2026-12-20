@@ -2,9 +2,9 @@ pub mod theme;
 
 use crate::config::{AppConfig, DownloadMode, PlaylistScope, VideoQuality};
 use crate::engine::{
-    analyze_url, execute_download_job, url_has_specific_video_id, url_looks_like_playlist,
-    ActiveSlotView, DownloadJobView, EngineEvent, GateState, GateStrip, JobRequest, JobStatus,
-    ProbedMedia,
+    analyze_url, execute_download_job, new_slot_cancel_map, url_has_specific_video_id,
+    url_looks_like_playlist, ActiveSlotView, DownloadJobView, EngineEvent, GateState, GateStrip,
+    JobRequest, JobStatus, ProbedMedia, SlotCancelMap,
 };
 use crate::security::defender::locate_mpcmdrun;
 use crate::security::integrity::ToolSuite;
@@ -62,6 +62,7 @@ pub struct AegisApp {
     next_job_id: u64,
     jobs: Vec<DownloadJobView>,
     cancel_flags: HashMap<u64, Arc<AtomicBool>>,
+    slot_cancel_maps: HashMap<u64, SlotCancelMap>,
 
     tx: UnboundedSender<EngineEvent>,
     rx: UnboundedReceiver<EngineEvent>,
@@ -106,6 +107,7 @@ impl AegisApp {
             next_job_id: 1,
             jobs: Vec::new(),
             cancel_flags: HashMap::new(),
+            slot_cancel_maps: HashMap::new(),
             tx,
             rx,
             status_banner: None,
@@ -140,6 +142,12 @@ impl AegisApp {
                             self.probed = None;
                             self.inspect_error = Some(e);
                         }
+                    }
+                }
+                EngineEvent::BatchStarted { id, total_count } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        job.total_items = total_count;
+                        job.completed_items = 0;
                     }
                 }
                 EngineEvent::JobUpdated {
@@ -192,6 +200,8 @@ impl AegisApp {
                 } => {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         job.active_slots.retain(|s| s.slot_num != slot_num);
+                        job.completed_items = done_count;
+                        job.total_items = total_count;
                         if total_count > 0 {
                             job.progress = (done_count as f32 / total_count as f32).clamp(0.0, 0.99);
                         }
@@ -207,6 +217,7 @@ impl AegisApp {
                     output_folder,
                 } => {
                     self.cancel_flags.remove(&id);
+                    self.slot_cancel_maps.remove(&id);
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         job.status = status;
                         job.progress = if status == JobStatus::Completed {
@@ -278,7 +289,9 @@ impl AegisApp {
         self.next_job_id += 1;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let slot_cancels = new_slot_cancel_map();
         self.cancel_flags.insert(id, cancel.clone());
+        self.slot_cancel_maps.insert(id, slot_cancels.clone());
 
         self.jobs.insert(
             0,
@@ -289,6 +302,8 @@ impl AegisApp {
                 quality: self.quality,
                 status: JobStatus::Queued,
                 progress: 0.0,
+                completed_items: 0,
+                total_items: 0,
                 detail: "Preparing...".into(),
                 gates: GateStrip::default(),
                 audit: SecurityAudit::default(),
@@ -321,7 +336,7 @@ impl AegisApp {
         let egui_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            execute_download_job(req, cfg, tools, cancel, tx, move || {
+            execute_download_job(req, cfg, tools, cancel, slot_cancels, tx, move || {
                 egui_ctx.request_repaint();
             })
             .await;
@@ -859,6 +874,7 @@ impl AegisApp {
         ui.add_space(8.0);
 
         let mut cancel_job_id: Option<u64> = None;
+        let mut cancel_slot_req: Option<(u64, usize)> = None;
         for job in &mut self.jobs {
             let border = match job.status {
                 JobStatus::Blocked => DANGER_BORDER,
@@ -866,134 +882,194 @@ impl AegisApp {
             };
 
             full_width_card(ui, BG_SURFACE, border, 10, 12, |ui| {
-                // Header row: exact uniform vertical centering (26px) + matching 13px font + fluid layout truncation
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), SMALL_BTN_SIZE.y),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let is_running = matches!(
-                            job.status,
-                            JobStatus::Queued
-                                | JobStatus::Downloading
-                                | JobStatus::Verifying
-                                | JobStatus::Sanitizing
-                                | JobStatus::Scanning
-                        );
-                        let target_folder = job.output_folder.clone().or_else(|| {
-                            job.released_files
-                                .first()
-                                .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
-                        });
+                let card_inner_w = ui.available_width();
+                // Align header, summary row, and master progress bar to the EXACT same 10px horizontal
+                // inset as the inner slot rows so every text edge and bar shares one disciplined grid!
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(10, 0))
+                    .show(ui, |ui| {
+                        ui.set_width((card_inner_w - 20.0).max(120.0));
 
-                        // Compute exact width needed by right-side controls + 16px breathing margin
-                        let time_w = 42.0_f32;
-                        let right_controls_w = if is_running {
-                            SMALL_BTN_SIZE.x + time_w + 24.0
-                        } else if target_folder.is_some() {
-                            SMALL_BTN_SIZE.x * 2.0 + time_w + 32.0
-                        } else {
-                            SMALL_BTN_SIZE.x + time_w + 24.0
-                        };
-
-                        let left_w = (ui.available_width() - right_controls_w).max(140.0);
+                        // Header row: exact uniform vertical centering (26px) + matching 13px font + fluid layout truncation
                         ui.allocate_ui_with_layout(
-                            Vec2::new(left_w, SMALL_BTN_SIZE.y),
+                            Vec2::new(ui.available_width(), SMALL_BTN_SIZE.y),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                let (st_text, st_col) = status_label(job.status);
-                                ui.label(
-                                    RichText::new(st_text)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(st_col),
+                                let is_running = matches!(
+                                    job.status,
+                                    JobStatus::Queued
+                                        | JobStatus::Downloading
+                                        | JobStatus::Verifying
+                                        | JobStatus::Sanitizing
+                                        | JobStatus::Scanning
                                 );
-                                ui.add_space(4.0);
-                                // Cooler, equal-size 13px URL that naturally fills all available width before eliding!
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&job.url)
-                                            .size(13.0)
-                                            .color(egui::Color32::from_rgb(0x88, 0x8B, 0x96)),
-                                    )
-                                    .truncate(),
+                                let target_folder = job.output_folder.clone().or_else(|| {
+                                    job.released_files
+                                        .first()
+                                        .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
+                                });
+
+                                // Compute exact width needed by right-side controls + 16px breathing margin
+                                let time_w = 40.0_f32;
+                                let right_controls_w = if is_running {
+                                    SMALL_BTN_SIZE.x + time_w + 24.0
+                                } else if target_folder.is_some() {
+                                    SMALL_BTN_SIZE.x * 2.0 + time_w + 32.0
+                                } else {
+                                    SMALL_BTN_SIZE.x + time_w + 24.0
+                                };
+
+                                let left_w = (ui.available_width() - right_controls_w).max(140.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, SMALL_BTN_SIZE.y),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let (st_text, st_col) = status_label(job.status);
+                                        ui.label(
+                                            RichText::new(st_text)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(st_col),
+                                        );
+                                        ui.add_space(4.0);
+                                        // Unified secondary color, equal-size 13px URL filling all width before eliding
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&job.url)
+                                                    .size(13.0)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        // Exact mathematical vertical center & proportional 13px font matching Cancel button
+                                        let time_str = job.created_at.format("%H:%M").to_string();
+                                        let (t_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(time_w, SMALL_BTN_SIZE.y),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(t_rect.max.x, t_rect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            time_str,
+                                            egui::FontId::proportional(13.0),
+                                            TEXT_SECONDARY,
+                                        );
+                                        ui.add_space(4.0);
+
+                                        if is_running {
+                                            if primary_action_button(
+                                                ctx,
+                                                ui,
+                                                &format!("job_cancel_{}", job.id),
+                                                "Cancel",
+                                                SMALL_BTN_SIZE,
+                                                true,
+                                            ) {
+                                                cancel_job_id = Some(job.id);
+                                            }
+                                        } else {
+                                            let lbl = if job.expanded { "Hide" } else { "Details" };
+                                            if primary_action_button(
+                                                ctx,
+                                                ui,
+                                                &format!("job_details_{}", job.id),
+                                                lbl,
+                                                SMALL_BTN_SIZE,
+                                                true,
+                                            ) {
+                                                job.expanded = !job.expanded;
+                                            }
+                                            if let Some(folder) = target_folder
+                                                && primary_action_button(
+                                                    ctx,
+                                                    ui,
+                                                    &format!("job_folder_{}", job.id),
+                                                    "Folder",
+                                                    SMALL_BTN_SIZE,
+                                                    true,
+                                                )
+                                            {
+                                                let _ = open::that(folder);
+                                            }
+                                        }
+                                    },
                                 );
                             },
                         );
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        let is_active = !matches!(
+                            job.status,
+                            JobStatus::Completed
+                                | JobStatus::Blocked
+                                | JobStatus::Failed
+                                | JobStatus::Cancelled
+                        );
+                        let is_indeterminate = matches!(
+                            job.status,
+                            JobStatus::Queued
+                                | JobStatus::Verifying
+                                | JobStatus::Sanitizing
+                                | JobStatus::Scanning
+                        );
+
+                        // Live averaged aggregate progress across completed + currently running parallel slots
+                        let live_progress = if job.total_items > 0 && is_active {
+                            let active_sum: f32 = job
+                                .active_slots
+                                .iter()
+                                .map(|s| s.progress.clamp(0.0, 1.0))
+                                .sum();
+                            ((job.completed_items as f32 + active_sum) / job.total_items as f32)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            job.progress.clamp(0.0, 1.0)
+                        };
+
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(job.created_at.format("%H:%M").to_string())
-                                    .monospace()
-                                    .size(12.5)
-                                    .color(TEXT_MUTED),
+                                RichText::new(&job.detail)
+                                    .size(12.0)
+                                    .color(match job.status {
+                                        JobStatus::Blocked => DANGER_TEXT,
+                                        JobStatus::Failed => WARN_TEXT,
+                                        _ => TEXT_SECONDARY,
+                                    }),
                             );
-                            ui.add_space(4.0);
-
-                            if is_running {
-                                if ui
-                                    .add_sized(SMALL_BTN_SIZE, egui::Button::new("Cancel"))
-                                    .clicked()
-                                {
-                                    cancel_job_id = Some(job.id);
-                                }
-                            } else {
-                                let lbl = if job.expanded { "Hide" } else { "Details" };
-                                if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new(lbl)).clicked() {
-                                    job.expanded = !job.expanded;
-                                }
-                                if let Some(folder) = target_folder
-                                    && ui
-                                        .add_sized(SMALL_BTN_SIZE, egui::Button::new("Folder"))
-                                        .clicked()
-                                {
-                                    let _ = open::that(folder);
-                                }
-                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if is_indeterminate {
+                                        draw_bouncing_dots(ctx, ui);
+                                    } else if is_active {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.0}%",
+                                                live_progress * 100.0
+                                            ))
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                },
+                            );
                         });
-                    },
-                );
 
-                ui.add_space(4.0);
-                let is_active = !matches!(
-                    job.status,
-                    JobStatus::Completed
-                        | JobStatus::Blocked
-                        | JobStatus::Failed
-                        | JobStatus::Cancelled
-                );
-                let is_indeterminate = matches!(
-                    job.status,
-                    JobStatus::Queued
-                        | JobStatus::Verifying
-                        | JobStatus::Sanitizing
-                        | JobStatus::Scanning
-                );
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&job.detail)
-                            .size(12.0)
-                            .color(match job.status {
-                                JobStatus::Blocked => DANGER_TEXT,
-                                JobStatus::Failed => WARN_TEXT,
-                                _ => TEXT_SECONDARY,
-                            }),
-                    );
-                    if is_indeterminate {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_bouncing_dots(ctx, ui);
-                        });
-                    }
-                });
-
-                if is_active {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::ProgressBar::new(job.progress.clamp(0.0, 1.0))
-                            .desired_height(3.0)
-                            .fill(PROGRESS_FILL),
-                    );
-                }
+                        if is_active {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::ProgressBar::new(live_progress)
+                                    .desired_height(3.0)
+                                    .fill(PROGRESS_FILL),
+                            );
+                        }
+                    });
 
                 // Dynamic animated multi-bar parallel slots (exact non-clipping height + smooth expand/collapse!)
                 let slot_stride = 58.0_f32;
@@ -1022,10 +1098,22 @@ impl AegisApp {
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                         );
                         child_ui.set_clip_rect(clip_rect);
-                        render_active_slot_rows(ctx, &mut child_ui, avail_w, &job.active_slots);
+                        if let Some(slot_num) = render_active_slot_rows(
+                            ctx,
+                            &mut child_ui,
+                            job.id,
+                            avail_w,
+                            &job.active_slots,
+                        ) {
+                            cancel_slot_req = Some((job.id, slot_num));
+                        }
                     } else if !job.active_slots.is_empty() {
                         // Settled state: natural full layout guarantees ZERO bottom clipping!
-                        render_active_slot_rows(ctx, ui, avail_w, &job.active_slots);
+                        if let Some(slot_num) =
+                            render_active_slot_rows(ctx, ui, job.id, avail_w, &job.active_slots)
+                        {
+                            cancel_slot_req = Some((job.id, slot_num));
+                        }
                     }
                 }
 
@@ -1097,8 +1185,22 @@ impl AegisApp {
             ui.add_space(8.0);
         }
 
-        if let Some(id) = cancel_job_id
-            && let Some(flag) = self.cancel_flags.get(&id)
+        if let Some(id) = cancel_job_id {
+            if let Some(flag) = self.cancel_flags.get(&id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(map) = self.slot_cancel_maps.get(&id)
+                && let Ok(guard) = map.lock()
+            {
+                for flag in guard.values() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some((job_id, slot_num)) = cancel_slot_req
+            && let Some(map) = self.slot_cancel_maps.get(&job_id)
+            && let Ok(guard) = map.lock()
+            && let Some(flag) = guard.get(&slot_num)
         {
             flag.store(true, Ordering::Relaxed);
         }
@@ -1359,13 +1461,24 @@ fn is_direct_download_candidate(url: &str) -> bool {
 fn render_active_slot_rows(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
+    job_id: u64,
     avail_w: f32,
     slots: &[ActiveSlotView],
-) {
+) -> Option<usize> {
     ui.add_space(8.0);
-    let inner_w = (avail_w - 22.0).max(120.0);
+    let inner_w = (avail_w - 20.0).max(120.0);
+    let mut cancelled_slot: Option<usize> = None;
+
     for slot in slots {
-        Frame::NONE
+        let hover_id = egui::Id::new(("slot_hover_state", job_id, slot.slot_num));
+        let prev_hovered = ctx.data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
+        let hover_t = ctx.animate_bool_with_time(
+            egui::Id::new(("slot_cancel_fade", job_id, slot.slot_num)),
+            prev_hovered,
+            0.14,
+        );
+
+        let frame_resp = Frame::NONE
             .fill(egui::Color32::from_rgb(0x16, 0x16, 0x1B))
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
@@ -1376,14 +1489,16 @@ fn render_active_slot_rows(
                     Vec2::new(inner_w, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        // Reserve exact width for full speed/ETA text on the right (no mid-string cutting!)
+                        // Reserve exact width for full speed/ETA + smoothly fading per-slot cancel icon
                         let detail_galley = ui.painter().layout_no_wrap(
                             slot.detail.clone(),
                             egui::FontId::monospace(11.5),
                             TEXT_SECONDARY,
                         );
-                        let dots_w = if slot.indeterminate { 34.0 } else { 0.0 };
-                        let right_w = (detail_galley.size().x + dots_w + 18.0).min(inner_w * 0.52);
+                        let dots_w = if slot.indeterminate { 32.0 } else { 0.0 };
+                        let cancel_w = if hover_t > 0.01 { 24.0 * hover_t } else { 0.0 };
+                        let right_w =
+                            (detail_galley.size().x + dots_w + cancel_w + 18.0).min(inner_w * 0.56);
                         let left_w = (inner_w - right_w).max(120.0);
 
                         ui.allocate_ui_with_layout(
@@ -1394,9 +1509,9 @@ fn render_active_slot_rows(
                                     RichText::new(format!("#{:03}", slot.slot_num))
                                         .monospace()
                                         .size(11.5)
-                                        .color(TEXT_MUTED),
+                                        .color(TEXT_SECONDARY),
                                 );
-                                // Fluid truncation: fills all space up to clean margin before speed readout!
+                                // Fluid truncation: fills all space up to clean margin before speed readout
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&slot.title)
@@ -1409,6 +1524,68 @@ fn render_active_slot_rows(
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Hover-revealed smooth fade-in individual cancel button
+                            if hover_t > 0.02 {
+                                let btn_w = (18.0 * hover_t).max(1.0);
+                                let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                    Vec2::new(btn_w, 18.0),
+                                    egui::Sense::click(),
+                                );
+                                let btn_resp = btn_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Cancel this item");
+                                let alpha = (hover_t * 255.0).round() as u8;
+                                let bg = if btn_resp.hovered() {
+                                    egui::Color32::from_rgba_unmultiplied(0x28, 0x28, 0x30, alpha)
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(0x1C, 0x1C, 0x22, alpha)
+                                };
+                                let brd = if btn_resp.hovered() {
+                                    egui::Color32::from_rgba_unmultiplied(0x3C, 0x3C, 0x46, alpha)
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(0x28, 0x28, 0x30, alpha)
+                                };
+                                let icon_col = if btn_resp.hovered() {
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        TEXT_PRIMARY.r(),
+                                        TEXT_PRIMARY.g(),
+                                        TEXT_PRIMARY.b(),
+                                        alpha,
+                                    )
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        TEXT_SECONDARY.r(),
+                                        TEXT_SECONDARY.g(),
+                                        TEXT_SECONDARY.b(),
+                                        alpha,
+                                    )
+                                };
+                                ui.painter().rect(
+                                    btn_rect,
+                                    CornerRadius::same(4),
+                                    bg,
+                                    Stroke::new(1.0_f32, brd),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if btn_rect.width() >= 10.0 {
+                                    let c = btn_rect.center();
+                                    let r = 3.2 * hover_t;
+                                    let stroke = Stroke::new(1.3_f32, icon_col);
+                                    ui.painter().line_segment(
+                                        [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+                                        stroke,
+                                    );
+                                    ui.painter().line_segment(
+                                        [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
+                                        stroke,
+                                    );
+                                }
+                                if btn_resp.clicked() {
+                                    cancelled_slot = Some(slot.slot_num);
+                                }
+                                ui.add_space(4.0 * hover_t);
+                            }
+
                             if slot.indeterminate {
                                 draw_bouncing_dots(ctx, ui);
                                 ui.add_space(4.0);
@@ -1432,11 +1609,23 @@ fn render_active_slot_rows(
                         .fill(PROGRESS_FILL),
                 );
             });
+
+        let slot_rect = frame_resp.response.rect;
+        let now_hovered = ctx
+            .pointer_hover_pos()
+            .is_some_and(|p| slot_rect.contains(p));
+        ctx.data_mut(|d| d.insert_temp(hover_id, now_hovered));
+        if now_hovered != prev_hovered {
+            ctx.request_repaint();
+        }
+
         ui.add_space(5.0);
     }
+
+    cancelled_slot
 }
 
-/// Crisp rounded-square checkbox matching chamfered rectangle geometry (never circular!)
+/// Calm theme-matched rounded-square checkbox blending seamlessly with neutral carbon buttons
 fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
     let size = Vec2::splat(16.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -1450,11 +1639,15 @@ fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
     let (fill, border) = if *checked {
         (
             if resp.hovered() {
-                egui::Color32::from_rgb(0x32, 0x32, 0x3C)
+                egui::Color32::from_rgb(0x24, 0x24, 0x2B)
             } else {
-                egui::Color32::from_rgb(0x26, 0x26, 0x2E)
+                egui::Color32::from_rgb(0x1C, 0x1C, 0x22)
             },
-            egui::Color32::from_rgb(0x52, 0x52, 0x5E),
+            if resp.hovered() {
+                egui::Color32::from_rgb(0x38, 0x38, 0x42)
+            } else {
+                egui::Color32::from_rgb(0x2C, 0x2C, 0x34)
+            },
         )
     } else {
         (
@@ -1472,10 +1665,10 @@ fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
     );
 
     if *checked {
-        let p1 = egui::pos2(rect.min.x + 3.8, rect.center().y + 0.4);
-        let p2 = egui::pos2(rect.min.x + 6.8, rect.max.y - 4.2);
-        let p3 = egui::pos2(rect.max.x - 3.6, rect.min.y + 4.4);
-        let check_stroke = Stroke::new(1.6_f32, TEXT_PRIMARY);
+        let p1 = egui::pos2(rect.min.x + 4.0, rect.center().y + 0.4);
+        let p2 = egui::pos2(rect.min.x + 6.8, rect.max.y - 4.3);
+        let p3 = egui::pos2(rect.max.x - 3.8, rect.min.y + 4.5);
+        let check_stroke = Stroke::new(1.45_f32, egui::Color32::from_rgb(0xC8, 0xC8, 0xD2));
         ui.painter().line_segment([p1, p2], check_stroke);
         ui.painter().line_segment([p2, p3], check_stroke);
     }
@@ -1514,13 +1707,13 @@ fn draw_bouncing_dots(ctx: &egui::Context, ui: &mut egui::Ui) {
         let lift = (phase.sin().max(0.0) as f32) * 3.0;
         let alpha_t = (phase.sin() * 0.5 + 0.5) as f32;
         let col = lerp_color(
-            egui::Color32::from_rgb(0x5A, 0x5A, 0x64),
-            egui::Color32::from_rgb(0xB4, 0xB4, 0xBE),
+            egui::Color32::from_rgb(0x3C, 0x3C, 0x45),
+            egui::Color32::from_rgb(0x76, 0x76, 0x82),
             alpha_t,
         );
         let cx = rect.min.x + 4.0 + (idx as f32) * 8.5;
         ui.painter()
-            .circle_filled(egui::pos2(cx, base_y - lift), 2.1, col);
+            .circle_filled(egui::pos2(cx, base_y - lift), 2.0, col);
     }
 }
 

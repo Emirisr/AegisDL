@@ -17,12 +17,19 @@ use crate::security::sanitizer::sanitize_media_file;
 use crate::security::url_guard::validate_url_with_dns;
 use crate::security::{SecurityAudit, SecurityError};
 use chrono::{DateTime, Local};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
+
+pub type SlotCancelMap = Arc<std::sync::Mutex<HashMap<usize, Arc<AtomicBool>>>>;
+
+pub fn new_slot_cancel_map() -> SlotCancelMap {
+    Arc::new(std::sync::Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbedKind {
@@ -136,6 +143,8 @@ pub struct DownloadJobView {
     pub quality: VideoQuality,
     pub status: JobStatus,
     pub progress: f32,
+    pub completed_items: usize,
+    pub total_items: usize,
     pub detail: String,
     pub gates: GateStrip,
     pub audit: SecurityAudit,
@@ -160,6 +169,10 @@ pub struct JobRequest {
 #[derive(Debug)]
 pub enum EngineEvent {
     AnalyzeFinished(Result<ProbedMedia, String>),
+    BatchStarted {
+        id: u64,
+        total_count: usize,
+    },
     JobUpdated {
         id: u64,
         status: JobStatus,
@@ -235,6 +248,7 @@ pub async fn execute_download_job(
     cfg: AppConfig,
     tools: Option<ToolSuite>,
     cancel: Arc<AtomicBool>,
+    slot_cancels: SlotCancelMap,
     tx: UnboundedSender<EngineEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
 ) {
@@ -366,7 +380,7 @@ pub async fn execute_download_job(
             None
         };
 
-    // ── PATH A: STREAMING 3x PARALLEL PLAYLIST PIPELINE (238+ EPISODES / MUSIC PLAYLISTS) ──
+    // ── PATH A: STREAMING PARALLEL PLAYLIST PIPELINE (238+ EPISODES / MUSIC PLAYLISTS) ──
     if let Some((playlist_title, items)) = streaming_batch {
         run_streaming_playlist_job(
             &req,
@@ -376,6 +390,7 @@ pub async fn execute_download_job(
             &cfg,
             &suite,
             &cancel,
+            &slot_cancels,
             &mut gates,
             &mut audit,
             &tx,
@@ -506,11 +521,24 @@ async fn run_streaming_playlist_job(
     cfg: &AppConfig,
     suite: &ToolSuite,
     cancel: &Arc<AtomicBool>,
+    slot_cancels: &SlotCancelMap,
     gates: &mut GateStrip,
     audit: &mut SecurityAudit,
     tx: &UnboundedSender<EngineEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
+    struct SlotCancelGuard {
+        map: SlotCancelMap,
+        num: usize,
+    }
+    impl Drop for SlotCancelGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.map.lock() {
+                guard.remove(&self.num);
+            }
+        }
+    }
+
     let total = items.len();
     let pad_width = if total >= 1000 { 4 } else if total >= 100 { 3 } else { 2 };
 
@@ -543,6 +571,10 @@ async fn run_streaming_playlist_job(
         format!("Streaming {total} items ({concurrency}x parallel) into '{folder_name}'"),
     );
 
+    let _ = tx.send(EngineEvent::BatchStarted {
+        id: req.id,
+        total_count: total,
+    });
     let _ = tx.send(EngineEvent::JobUpdated {
         id: req.id,
         status: JobStatus::Downloading,
@@ -555,6 +587,7 @@ async fn run_streaming_playlist_job(
     let sem = Arc::new(Semaphore::new(concurrency));
     let done_count = Arc::new(AtomicUsize::new(0));
     let skipped_existing = Arc::new(AtomicUsize::new(0));
+    let cancelled_items = Arc::new(AtomicUsize::new(0));
     let failed_items = Arc::new(AtomicUsize::new(0));
     let released_all = Arc::new(Mutex::new(Vec::<ReleasedFile>::new()));
     let shared_audit = Arc::new(Mutex::new(audit.clone()));
@@ -587,10 +620,12 @@ async fn run_streaming_playlist_job(
         let cfg = cfg.clone();
         let suite = suite.clone();
         let cancel = cancel.clone();
+        let slot_cancels = slot_cancels.clone();
         let tx = tx.clone();
         let repaint = repaint.clone();
         let done_count = done_count.clone();
         let skipped_existing = skipped_existing.clone();
+        let cancelled_items = cancelled_items.clone();
         let failed_items = failed_items.clone();
         let released_all = released_all.clone();
         let shared_audit = shared_audit.clone();
@@ -598,6 +633,17 @@ async fn run_streaming_playlist_job(
 
         join_set.spawn(async move {
             let _permit = permit;
+            let slot_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+            if let Ok(mut map) = slot_cancels.lock() {
+                map.insert(num, slot_cancel.clone());
+            }
+            let _slot_guard = SlotCancelGuard {
+                map: slot_cancels,
+                num,
+            };
+            if slot_cancel.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return;
+            }
 
             // Resume support: skip already-downloaded numbered tracks immediately!
             if playlist_track_already_exists(&playlist_dir, &prefix) {
@@ -689,14 +735,14 @@ async fn run_streaming_playlist_job(
                     true,
                     aria2_conns,
                     false, // tools already SHA-256 verified at job start!
-                    &cancel,
+                    &slot_cancel,
                     |p| {
                         let _ = tx.send(EngineEvent::SlotUpdated {
                             id: req_id,
                             slot_num: num,
                             title: item.title.clone(),
                             detail: p.status_line,
-                            progress: (p.percent * 0.85).clamp(0.0, 0.85),
+                            progress: (p.percent * 0.90).clamp(0.0, 0.88),
                             indeterminate: false,
                         });
                         repaint();
@@ -717,7 +763,7 @@ async fn run_streaming_playlist_job(
                     Some(&parent_url),
                     quarantine.raw_dir(),
                     max_bytes,
-                    &cancel,
+                    &slot_cancel,
                     |dp| {
                         let frac = dp
                             .total_bytes
@@ -733,7 +779,7 @@ async fn run_streaming_playlist_job(
                                 dp.downloaded_bytes as f64 / (1024.0 * 1024.0),
                                 dp.speed_bps / (1024.0 * 1024.0)
                             ),
-                            progress: (frac * 0.85).clamp(0.0, 0.85),
+                            progress: (frac * 0.88).clamp(0.0, 0.88),
                             indeterminate: false,
                         });
                         repaint();
@@ -745,11 +791,20 @@ async fn run_streaming_playlist_job(
 
             if let Err(e) = item_fetch {
                 if !cancel.load(Ordering::Relaxed) {
-                    failed_items.fetch_add(1, Ordering::Relaxed);
+                    let was_slot_cancel = slot_cancel.load(Ordering::Relaxed);
+                    if was_slot_cancel {
+                        cancelled_items.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        failed_items.fetch_add(1, Ordering::Relaxed);
+                    }
                     let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                     shared_audit.lock().await.record(
-                        "Playlist Item Skipped",
-                        false,
+                        if was_slot_cancel {
+                            "Playlist Item Cancelled"
+                        } else {
+                            "Playlist Item Skipped"
+                        },
+                        was_slot_cancel,
                         format!("[{num}/{total}] {}: {e}", item.title),
                     );
                     let _ = tx.send(EngineEvent::SlotFinished {
@@ -757,6 +812,14 @@ async fn run_streaming_playlist_job(
                         slot_num: num,
                         done_count: finished,
                         total_count: total,
+                    });
+                    let g = shared_gates.lock().await.clone();
+                    let _ = tx.send(EngineEvent::JobUpdated {
+                        id: req_id,
+                        status: JobStatus::Downloading,
+                        progress: (finished as f32 / total as f32).clamp(0.0, 0.99),
+                        detail: format!("{finished} / {total} completed · {folder_name_cloned}"),
+                        gates: g,
                     });
                     repaint();
                 }
@@ -806,7 +869,7 @@ async fn run_streaming_playlist_job(
                 req_mode,
                 &ep_cfg,
                 &suite,
-                &cancel,
+                &slot_cancel,
                 &mut local_gates,
                 &mut item_audit,
                 |_st, sub_pct, msg, _g| {
@@ -815,7 +878,7 @@ async fn run_streaming_playlist_job(
                         slot_num: num,
                         title: item.title.clone(),
                         detail: msg,
-                        progress: (0.85 + sub_pct * 0.15).clamp(0.85, 0.99),
+                        progress: (0.88 + sub_pct * 0.11).clamp(0.88, 0.99),
                         indeterminate: true,
                     });
                     repaint();
@@ -843,21 +906,41 @@ async fn run_streaming_playlist_job(
                     });
                     repaint();
                 }
-                Err((_, msg)) => {
-                    failed_items.fetch_add(1, Ordering::Relaxed);
-                    let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    shared_audit.lock().await.record(
-                        "Playlist Item Blocked",
-                        false,
-                        format!("[{num}/{total}] {}: {msg}", item.title),
-                    );
-                    let _ = tx.send(EngineEvent::SlotFinished {
-                        id: req_id,
-                        slot_num: num,
-                        done_count: finished,
-                        total_count: total,
-                    });
-                    repaint();
+                Err((st, msg)) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let was_slot_cancel =
+                            st == JobStatus::Cancelled || slot_cancel.load(Ordering::Relaxed);
+                        if was_slot_cancel {
+                            cancelled_items.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            failed_items.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        shared_audit.lock().await.record(
+                            if was_slot_cancel {
+                                "Playlist Item Cancelled"
+                            } else {
+                                "Playlist Item Blocked"
+                            },
+                            was_slot_cancel,
+                            format!("[{num}/{total}] {}: {msg}", item.title),
+                        );
+                        let _ = tx.send(EngineEvent::SlotFinished {
+                            id: req_id,
+                            slot_num: num,
+                            done_count: finished,
+                            total_count: total,
+                        });
+                        let g = shared_gates.lock().await.clone();
+                        let _ = tx.send(EngineEvent::JobUpdated {
+                            id: req_id,
+                            status: JobStatus::Downloading,
+                            progress: (finished as f32 / total as f32).clamp(0.0, 0.99),
+                            detail: format!("{finished} / {total} completed · {folder_name_cloned}"),
+                            gates: g,
+                        });
+                        repaint();
+                    }
                 }
             }
         });
@@ -870,6 +953,7 @@ async fn run_streaming_playlist_job(
     *audit = shared_audit.lock().await.clone();
     *gates = shared_gates.lock().await.clone();
     let skipped = skipped_existing.load(Ordering::Relaxed);
+    let cancelled_cnt = cancelled_items.load(Ordering::Relaxed);
     let failed = failed_items.load(Ordering::Relaxed);
 
     if cancel.load(Ordering::Relaxed) {
@@ -892,11 +976,19 @@ async fn run_streaming_playlist_job(
     }
 
     if final_released.is_empty() && skipped == 0 {
-        gates.released = GateState::Failed;
+        let (st, msg) = if cancelled_cnt > 0 && failed == 0 {
+            (JobStatus::Cancelled, format!("Cancelled · 0/{total} saved"))
+        } else {
+            gates.released = GateState::Failed;
+            (
+                JobStatus::Failed,
+                format!("0/{total} items downloaded ({failed} unavailable or blocked)"),
+            )
+        };
         let _ = tx.send(EngineEvent::JobFinished {
             id: req.id,
-            status: JobStatus::Failed,
-            detail: format!("0/{total} items downloaded ({failed} unavailable or blocked)"),
+            status: st,
+            detail: msg,
             gates: gates.clone(),
             audit: audit.clone(),
             released_files: Vec::new(),
@@ -911,21 +1003,29 @@ async fn run_streaming_playlist_job(
         "Playlist Complete",
         true,
         format!(
-            "Saved {} new, {} already existed, {} skipped/failed in '{}'",
+            "Saved {} new, {} already existed, {} cancelled, {} skipped/failed in '{}'",
             final_released.len(),
             skipped,
+            cancelled_cnt,
             failed,
             folder_name
         ),
     );
+    let mut extras = Vec::new();
+    if cancelled_cnt > 0 {
+        extras.push(format!("{cancelled_cnt} cancelled"));
+    }
+    if failed > 0 {
+        extras.push(format!("{failed} unavailable"));
+    }
+    let extra_str = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", extras.join(", "))
+    };
     let summary = format!(
-        "Completed · {} saved{} in {}",
+        "Completed · {} saved{extra_str} in {}",
         final_released.len() + skipped,
-        if failed > 0 {
-            format!(" ({failed} unavailable)")
-        } else {
-            String::new()
-        },
         folder_name
     );
 
@@ -1535,7 +1635,7 @@ mod tests {
             playlist_title: None,
         };
 
-        execute_download_job(req, cfg, None, cancel, tx, || {}).await;
+        execute_download_job(req, cfg, None, cancel, new_slot_cancel_map(), tx, || {}).await;
 
         let mut final_status = None;
         let mut gate1 = None;
@@ -1565,7 +1665,7 @@ mod tests {
             playlist_title: None,
         };
 
-        execute_download_job(req, cfg, None, cancel, tx, || {}).await;
+        execute_download_job(req, cfg, None, cancel, new_slot_cancel_map(), tx, || {}).await;
 
         let mut final_status = None;
         while let Ok(ev) = rx.try_recv() {
@@ -1596,7 +1696,7 @@ mod tests {
             playlist_title: None,
         };
 
-        execute_download_job(req, cfg, Some(suite), cancel, tx, || {}).await;
+        execute_download_job(req, cfg, Some(suite), cancel, new_slot_cancel_map(), tx, || {}).await;
 
         let mut finished = None;
         while let Ok(ev) = rx.try_recv() {
@@ -1663,7 +1763,7 @@ mod tests {
             playlist_title: None,
         };
 
-        execute_download_job(req, cfg, Some(suite), cancel, tx, || {}).await;
+        execute_download_job(req, cfg, Some(suite), cancel, new_slot_cancel_map(), tx, || {}).await;
 
         let mut finished = None;
         while let Ok(ev) = rx.try_recv() {

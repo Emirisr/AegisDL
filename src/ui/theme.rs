@@ -8,9 +8,10 @@ pub const BG_HOVER: Color32 = Color32::from_rgb(0x22, 0x22, 0x27); // #222227
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x23); // #1E1E23
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x34); // #2D2D34
 
+/// Strictly 2-tone text hierarchy: 1 primary tone for key items + 1 unified secondary tone for all metadata
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF5); // #F4F4F5
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xAA); // #A1A1AA
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5A, 0x5A, 0x64); // #5A5A64
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x86, 0x86, 0x90); // #868690
+pub const TEXT_MUTED: Color32 = TEXT_SECONDARY; // Unified secondary tone (never a 3rd gray shade)
 
 /// Unified calm button palette (identical resting surface to sibling buttons — never tense/lit-up)
 pub const CTA_BG: Color32 = BG_ELEVATED; // #18181C

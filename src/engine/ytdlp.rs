@@ -231,7 +231,7 @@ where
     // Anti-stall parallel downloader via SHA-256 verified aria2c.exe (NO HTTP pipelining, 10s dead-socket recovery!)
     if let Some(ref a2) = tools.aria2c {
         let dl_args = format!(
-            "aria2c:--no-conf=true -x {conns} -s {conns} -k 2M --file-allocation=none --timeout=10 --connect-timeout=10 --lowest-speed-limit=80K --max-tries=8 --retry-wait=1 --summary-interval=1 --console-log-level=warn"
+            "aria2c:--no-conf=true -x {conns} -s {conns} -k 1M --file-allocation=none --async-dns=false --timeout=10 --connect-timeout=10 --lowest-speed-limit=64K --max-tries=10 --retry-wait=1 --summary-interval=1 --console-log-level=warn"
         );
         cmd.arg("--downloader")
             .arg(a2)
@@ -290,17 +290,50 @@ where
 
     if let Some(out_stream) = stdout {
         let mut lines = BufReader::new(out_stream).lines();
+        // Track stream index (video=0, audio=1) so multi-stream DASH downloads advance monotonically
+        // instead of jumping backwards to 0% when yt-dlp starts the audio track!
+        let mut stream_idx: usize = 0;
+        let mut saw_first_dest = false;
+        let mut high_water: f32 = 0.0;
+
+        let map_stream_pct = |raw_pct: f32, s_idx: usize, prev_hw: &mut f32| -> f32 {
+            let p = (raw_pct / 100.0).clamp(0.0, 1.0);
+            let mapped = if s_idx == 0 {
+                p * 0.85
+            } else {
+                0.85 + p * 0.13
+            };
+            if mapped > *prev_hw {
+                *prev_hw = mapped;
+            }
+            (*prev_hw).clamp(0.0, 0.98)
+        };
+
         while let Ok(Some(line)) = lines.next_line().await {
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill().await;
                 return Err(SecurityError::QuarantineViolation("Download cancelled".into()));
             }
-            if let Some(caps) = progress_regex().captures(&line)
+            let trimmed = line.trim();
+            if trimmed.starts_with("[download] Destination:") {
+                if saw_first_dest {
+                    stream_idx += 1;
+                } else {
+                    saw_first_dest = true;
+                }
+            } else if trimmed.starts_with("[Merger]") {
+                high_water = high_water.max(0.98);
+                on_progress(YtdlpProgress {
+                    percent: high_water,
+                    status_line: "Merging video & audio...".into(),
+                });
+            } else if let Some(caps) = progress_regex().captures(&line)
                 && let Ok(pct) = caps[1].parse::<f32>()
             {
+                let overall = map_stream_pct(pct, stream_idx, &mut high_water);
                 on_progress(YtdlpProgress {
-                    percent: (pct / 100.0).clamp(0.0, 1.0),
-                    status_line: line.trim().to_string(),
+                    percent: overall,
+                    status_line: trimmed.to_string(),
                 });
             } else if let Some(caps) = aria2_progress_regex().captures(&line)
                 && let Ok(pct) = caps[2].parse::<f32>()
@@ -311,8 +344,9 @@ where
                     .get(5)
                     .map(|m| format!(" · ETA {}", m.as_str()))
                     .unwrap_or_default();
+                let overall = map_stream_pct(pct, stream_idx, &mut high_water);
                 on_progress(YtdlpProgress {
-                    percent: (pct / 100.0).clamp(0.0, 1.0),
+                    percent: overall,
                     status_line: format!("{pct:.0}% of {size_str} at {dl_speed}/s{eta}"),
                 });
             }
