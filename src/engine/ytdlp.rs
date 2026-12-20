@@ -195,6 +195,71 @@ where
         }
     }
 
+    let use_aria2 = tools.aria2c.is_some();
+    let first = run_ytdlp_once(
+        tools,
+        url,
+        quarantine_raw_dir,
+        mode,
+        quality,
+        max_file_size_mb,
+        max_playlist_items,
+        single_item_only,
+        aria2_connections,
+        use_aria2,
+        cancel,
+        &mut on_progress,
+    )
+    .await?;
+
+    // If aria2c aborted due to a transient CDN throttle/403/socket drop, cleanly retry once with
+    // yt-dlp's built-in resumable HTTP chunked downloader so valid episodes never falsely fail!
+    if use_aria2
+        && matches!(first, YtdlpOutcome::Failed(_))
+        && !cancel.load(Ordering::Relaxed)
+    {
+        on_progress(YtdlpProgress {
+            percent: 0.0,
+            status_line: "Retrying with native downloader...".into(),
+        });
+        return run_ytdlp_once(
+            tools,
+            url,
+            quarantine_raw_dir,
+            mode,
+            quality,
+            max_file_size_mb,
+            max_playlist_items,
+            single_item_only,
+            aria2_connections,
+            false,
+            cancel,
+            &mut on_progress,
+        )
+        .await;
+    }
+
+    Ok(first)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_once<F>(
+    tools: &ToolSuite,
+    url: &str,
+    quarantine_raw_dir: &Path,
+    mode: DownloadMode,
+    quality: VideoQuality,
+    max_file_size_mb: u64,
+    max_playlist_items: usize,
+    single_item_only: bool,
+    aria2_connections: usize,
+    use_aria2: bool,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut F,
+) -> Result<YtdlpOutcome, SecurityError>
+where
+    F: FnMut(YtdlpProgress),
+{
     let format_selector = build_format_selector(mode, quality);
     let conns = aria2_connections.clamp(4, 12);
 
@@ -212,9 +277,9 @@ where
         "--socket-timeout",
         "15",
         "--retries",
-        "5",
+        "8",
         "--fragment-retries",
-        "5",
+        "8",
         "--ffmpeg-location",
     ])
     .arg(&tools.tools_dir)
@@ -228,14 +293,19 @@ where
         cmd.args(["-S", "proto:https,res,fps,vcodec:h264,acodec:m4a"]);
     }
 
-    // Anti-stall parallel downloader via SHA-256 verified aria2c.exe (NO HTTP pipelining, 10s dead-socket recovery!)
-    if let Some(ref a2) = tools.aria2c {
+    // Parallel downloader via SHA-256 verified aria2c.exe (NO lowest-speed-limit abort so CDN throttling never kills valid videos!)
+    if use_aria2
+        && let Some(ref a2) = tools.aria2c
+    {
         let dl_args = format!(
-            "aria2c:--no-conf=true -x {conns} -s {conns} -k 1M --file-allocation=none --async-dns=false --timeout=10 --connect-timeout=10 --lowest-speed-limit=64K --max-tries=10 --retry-wait=1 --summary-interval=1 --console-log-level=warn"
+            "aria2c:--no-conf=true -x {conns} -s {conns} -k 1M --file-allocation=none --async-dns=false --timeout=15 --connect-timeout=10 --max-tries=10 --retry-wait=2 --summary-interval=1 --console-log-level=warn"
         );
         cmd.arg("--downloader")
             .arg(a2)
             .args(["--downloader-args", &dl_args]);
+    } else {
+        // Native fallback uses 10 MB chunked range requests to bypass YouTube single-stream throttling cleanly
+        cmd.args(["--http-chunk-size", "10M"]);
     }
 
     if let Some(js_rt) = locate_js_runtime(&tools.tools_dir) {
