@@ -41,6 +41,8 @@ struct YtdlpJson {
 #[derive(Debug, Deserialize)]
 struct YtdlpEntry {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     url: Option<String>,
@@ -78,7 +80,7 @@ pub async fn probe_ytdlp(
         url,
     ]);
 
-    let out = match timeout(Duration::from_secs(25), cmd.output()).await {
+    let out = match timeout(Duration::from_secs(45), cmd.output()).await {
         Ok(res) => res?,
         Err(_) => return Ok(None),
     };
@@ -104,11 +106,34 @@ pub async fn probe_ytdlp(
     if let Some(entries) = parsed.entries
         && !entries.is_empty()
     {
-        for (i, entry) in entries.into_iter().take(100).enumerate() {
-            if let Some(entry_url) = entry.webpage_url.or(entry.url) {
+        for (i, entry) in entries.into_iter().take(2500).enumerate() {
+            let entry_url = entry
+                .webpage_url
+                .or(entry.url)
+                .map(|u| {
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        u
+                    } else if extractor.to_ascii_lowercase().contains("youtube") {
+                        format!("https://www.youtube.com/watch?v={u}")
+                    } else {
+                        u
+                    }
+                })
+                .or_else(|| {
+                    entry.id.and_then(|id| {
+                        if extractor.to_ascii_lowercase().contains("youtube") {
+                            Some(format!("https://www.youtube.com/watch?v={id}"))
+                        } else {
+                            None
+                        }
+                    })
+                });
+            if let Some(resolved_url) = entry_url
+                && (resolved_url.starts_with("http://") || resolved_url.starts_with("https://"))
+            {
                 items.push(ProbedItem {
                     title: entry.title.unwrap_or_else(|| format!("Item #{}", i + 1)),
-                    url: entry_url,
+                    url: resolved_url,
                     kind: ProbedKind::Video,
                     ext_hint: Some("mp4".into()),
                     selected: true,
@@ -135,6 +160,7 @@ pub async fn probe_ytdlp(
 
 /// Hardened Tier-1 downloader via `yt-dlp.exe` into `quarantine_raw_dir`.
 /// Enforces `--no-config --no-exec --no-netrc --restrict-filenames --no-part --max-filesize --`.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_ytdlp<F>(
     tools: &ToolSuite,
     url: &str,
@@ -143,6 +169,7 @@ pub async fn download_ytdlp<F>(
     quality: VideoQuality,
     max_file_size_mb: u64,
     max_playlist_items: usize,
+    single_item_only: bool,
     verify_hash: bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: F,
@@ -157,7 +184,6 @@ where
 
     let format_selector = build_format_selector(mode, quality);
     let max_size_arg = format!("{max_file_size_mb}M");
-    let playlist_end = max_playlist_items.max(1).to_string();
 
     let mut cmd = hardened_command(&tools.ytdlp);
     cmd.args([
@@ -173,8 +199,6 @@ where
         "20",
         "--retries",
         "3",
-        "--playlist-end",
-        &playlist_end,
         "--max-filesize",
         &max_size_arg,
         "--ffmpeg-location",
@@ -183,6 +207,12 @@ where
     .arg("--paths")
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
+
+    if single_item_only {
+        cmd.arg("--no-playlist");
+    } else if max_playlist_items > 0 {
+        cmd.args(["--playlist-end", &max_playlist_items.to_string()]);
+    }
 
     match mode {
         DownloadMode::VideoMp4 => {

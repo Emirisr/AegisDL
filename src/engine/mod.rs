@@ -3,7 +3,7 @@ pub mod gallerydl;
 pub mod web_sniffer;
 pub mod ytdlp;
 
-use crate::config::{AppConfig, DownloadMode, VideoQuality};
+use crate::config::{AppConfig, DownloadMode, PlaylistScope, VideoQuality};
 use crate::engine::direct_dl::{download_direct_media, url_looks_like_direct_media};
 use crate::engine::gallerydl::{download_gallery, GalleryOutcome};
 use crate::engine::web_sniffer::sniff_webpage_media;
@@ -12,12 +12,12 @@ use crate::security::defender::scan_file_with_defender;
 use crate::security::filename_guard::sanitize_filename;
 use crate::security::integrity::{compute_sha256, ToolSuite};
 use crate::security::magic_guard::verify_magic_bytes;
-use crate::security::quarantine::QuarantineJob;
+use crate::security::quarantine::{assert_not_symlink_or_reparse, QuarantineJob};
 use crate::security::sanitizer::sanitize_media_file;
 use crate::security::url_guard::validate_url_with_dns;
 use crate::security::{SecurityAudit, SecurityError};
 use chrono::{DateTime, Local};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -129,6 +129,7 @@ pub struct DownloadJobView {
     pub gates: GateStrip,
     pub audit: SecurityAudit,
     pub released_files: Vec<ReleasedFile>,
+    pub output_folder: Option<PathBuf>,
     pub created_at: DateTime<Local>,
     pub expanded: bool,
 }
@@ -139,7 +140,9 @@ pub struct JobRequest {
     pub url: String,
     pub mode: DownloadMode,
     pub quality: VideoQuality,
+    pub playlist_scope: PlaylistScope,
     pub selected_items: Option<Vec<ProbedItem>>,
+    pub playlist_title: Option<String>,
 }
 
 #[derive(Debug)]
@@ -159,6 +162,7 @@ pub enum EngineEvent {
         gates: GateStrip,
         audit: SecurityAudit,
         released_files: Vec<ReleasedFile>,
+        output_folder: Option<PathBuf>,
     },
 }
 
@@ -173,14 +177,12 @@ pub async fn analyze_url(
         .map_err(|e| e.to_string())?;
     let clean_url = validated.to_string();
 
-    // Direct media file -> return right away via fast sniff
     if url_looks_like_direct_media(&clean_url) {
         return sniff_webpage_media(&clean_url)
             .await
             .map_err(|e| e.to_string());
     }
 
-    // Try Tier-1 yt-dlp probe first for supported video/social platforms
     if let Some(ref suite) = tools {
         match probe_ytdlp(suite, &clean_url, verify_hashes).await {
             Ok(Some(probed)) if !probed.items.is_empty() => return Ok(probed),
@@ -189,19 +191,19 @@ pub async fn analyze_url(
         }
     }
 
-    // Fallback to Tier-3 Zero-JS Web Sniffer for ANY generic website (blogs, municipal sites, embeds, etc.)
     let sniffed = sniff_webpage_media(&clean_url)
         .await
         .map_err(|e| e.to_string())?;
     if sniffed.items.is_empty() {
-        return Err(
-            "No downloadable video, audio, or image media was found on this page.".into(),
-        );
+        return Err("No downloadable media found on this page.".into());
     }
     Ok(sniffed)
 }
 
-/// Executes the full 7-Gate Zero-Trust Download & Sanitization Pipeline!
+/// Executes the full 7-Gate Zero-Trust Download & Sanitization Pipeline.
+/// For large playlists (e.g. 238-episode series, full seasons, or music playlists), streams
+/// ONE item at a time through quarantine -> verify -> sanitize -> Defender -> immediate release
+/// into a numbered playlist subfolder, with automatic resume & per-item fault tolerance!
 pub async fn execute_download_job(
     req: JobRequest,
     cfg: AppConfig,
@@ -227,49 +229,46 @@ pub async fn execute_download_job(
     let finish_err = |status: JobStatus,
                       detail: String,
                       gates: GateStrip,
-                      audit: SecurityAudit| {
+                      audit: SecurityAudit,
+                      released: Vec<ReleasedFile>,
+                      folder: Option<PathBuf>| {
         let _ = tx.send(EngineEvent::JobFinished {
             id: req.id,
             status,
             detail,
             gates,
             audit,
-            released_files: Vec::new(),
+            released_files: released,
+            output_folder: folder,
         });
         repaint();
     };
 
     // ── GATE 1: STRICT URL SYNTAX + LIVE DNS SSRF GUARD ──
     gates.url_ssrf = GateState::Active;
-    emit_progress(
-        JobStatus::Verifying,
-        0.05,
-        "Gate 1: Validating URL syntax & live DNS SSRF guard...".into(),
-        &gates,
-    );
+    emit_progress(JobStatus::Verifying, 0.03, "Validating URL & DNS...".into(), &gates);
 
     let validated_url = match validate_url_with_dns(&req.url).await {
         Ok(u) => {
             gates.url_ssrf = GateState::Passed;
-            audit.record("Gate 1 · URL & DNS SSRF", true, format!("Verified public host '{}'", u.host_str().unwrap_or("")));
+            audit.record(
+                "Gate 1 · URL & DNS SSRF",
+                true,
+                format!("Verified public host '{}'", u.host_str().unwrap_or("")),
+            );
             u
         }
         Err(e) => {
             gates.url_ssrf = GateState::Failed;
             audit.record("Gate 1 · URL & DNS SSRF", false, e.to_string());
-            finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
+            finish_err(JobStatus::Blocked, e.to_string(), gates, audit, Vec::new(), None);
             return;
         }
     };
 
     // ── GATE 4: TOOL BINARY SHA-256 INTEGRITY CHECK ──
     gates.integrity = GateState::Active;
-    emit_progress(
-        JobStatus::Verifying,
-        0.10,
-        "Gate 4: Verifying SHA-256 hashes of local media tools...".into(),
-        &gates,
-    );
+    emit_progress(JobStatus::Verifying, 0.06, "Verifying tool SHA-256 hashes...".into(), &gates);
 
     let suite = match tools {
         Some(s) => {
@@ -277,63 +276,108 @@ pub async fn execute_download_job(
                 if let Err(e) = s.verify_all_hashes() {
                     gates.integrity = GateState::Failed;
                     audit.record("Gate 4 · Tool SHA-256", false, e.to_string());
-                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
+                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit, Vec::new(), None);
                     return;
                 }
-                audit.record(
-                    "Gate 4 · Tool SHA-256",
-                    true,
-                    "All 4 binaries match tools.lock.json",
-                );
+                audit.record("Gate 4 · Tool SHA-256", true, "All 4 binaries match tools.lock.json");
             } else {
-                audit.record(
-                    "Gate 4 · Tool SHA-256",
-                    true,
-                    "Hash check bypassed by user setting",
-                );
+                audit.record("Gate 4 · Tool SHA-256", true, "Hash verification disabled in settings");
             }
             gates.integrity = GateState::Passed;
             s
         }
         None => {
             gates.integrity = GateState::Failed;
-            let msg = "Required media tools (yt-dlp/gallery-dl/ffmpeg/ffprobe) missing from tools/ directory".to_string();
+            let msg = "Required media tools missing from tools/ directory".to_string();
             audit.record("Gate 4 · Tool SHA-256", false, &msg);
-            finish_err(JobStatus::Failed, msg, gates, audit);
+            finish_err(JobStatus::Failed, msg, gates, audit, Vec::new(), None);
             return;
         }
     };
 
-    // ── GATE 5: CREATE ISOLATED PER-JOB UUID QUARANTINE SANDBOX ──
+    // ── CHECK FOR MULTI-ITEM PLAYLIST STREAMING MODE ──
+    // Triggered either when user selected multiple items in Analyze OR when FullPlaylist mode
+    // encounters a playlist URL (e.g., YouTube music playlist, 238-episode series, full season).
+    let streaming_batch: Option<(String, Vec<ProbedItem>)> =
+        if let Some(ref items) = req.selected_items {
+            let chosen: Vec<ProbedItem> = items.iter().filter(|i| i.selected).cloned().collect();
+            if chosen.len() > 1 {
+                let title = req
+                    .playlist_title
+                    .clone()
+                    .unwrap_or_else(|| "Batch_Download".into());
+                Some((title, chosen))
+            } else {
+                None
+            }
+        } else if req.playlist_scope == PlaylistScope::FullPlaylist
+            && req.mode != DownloadMode::ImageOriginal
+            && url_looks_like_playlist(validated_url.as_str())
+        {
+            emit_progress(
+                JobStatus::Verifying,
+                0.09,
+                "Resolving playlist entries...".into(),
+                &gates,
+            );
+            match probe_ytdlp(&suite, validated_url.as_str(), cfg.verify_tool_hashes).await {
+                Ok(Some(probed)) if probed.items.len() > 1 => {
+                    let mut items = probed.items;
+                    if cfg.max_gallery_items > 0 {
+                        items.truncate(cfg.max_gallery_items);
+                    }
+                    Some((probed.title, items))
+                }
+                Err(e) => {
+                    audit.record("Playlist Probe", false, e.to_string());
+                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit, Vec::new(), None);
+                    return;
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+    // ── PATH A: STREAMING PER-ITEM PLAYLIST PIPELINE (238+ EPISODES / MUSIC PLAYLISTS) ──
+    if let Some((playlist_title, items)) = streaming_batch {
+        run_streaming_playlist_job(
+            &req,
+            validated_url.as_str(),
+            &playlist_title,
+            &items,
+            &cfg,
+            &suite,
+            &cancel,
+            &mut gates,
+            &mut audit,
+            &tx,
+            &repaint,
+        )
+        .await;
+        return;
+    }
+
+    // ── PATH B: SINGLE ITEM / GALLERY PIPELINE ──
     gates.quarantine = GateState::Active;
     let quarantine = match QuarantineJob::create(&cfg.output_dir) {
         Ok(q) => {
             gates.quarantine = GateState::Passed;
-            audit.record(
-                "Gate 5 · Quarantine Sandbox",
-                true,
-                "Isolated UUID workspace created (symlink/reparse protected)",
-            );
+            audit.record("Gate 5 · Quarantine Sandbox", true, "Isolated UUID workspace created");
             q
         }
         Err(e) => {
             gates.quarantine = GateState::Failed;
             audit.record("Gate 5 · Quarantine Sandbox", false, e.to_string());
-            finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
+            finish_err(JobStatus::Blocked, e.to_string(), gates, audit, Vec::new(), None);
             return;
         }
     };
 
-    // ── FETCH MEDIA INTO QUARANTINE (3-TIER UNIVERSAL ROUTING) ──
     let max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
-    emit_progress(
-        JobStatus::Downloading,
-        0.15,
-        "Downloading into isolated quarantine sandbox...".into(),
-        &gates,
-    );
+    emit_progress(JobStatus::Downloading, 0.12, "Downloading...".into(), &gates);
 
-    let fetch_res = fetch_into_quarantine(
+    let fetch_res = fetch_single_into_quarantine(
         &req,
         validated_url.as_str(),
         &cfg,
@@ -342,7 +386,7 @@ pub async fn execute_download_job(
         max_bytes,
         &cancel,
         |pct, msg| {
-            let scaled = 0.15 + (pct.clamp(0.0, 1.0) * 0.50);
+            let scaled = 0.12 + (pct.clamp(0.0, 1.0) * 0.56);
             emit_progress(JobStatus::Downloading, scaled, msg, &gates);
         },
     )
@@ -363,39 +407,388 @@ pub async fn execute_download_job(
             JobStatus::Failed
         };
         audit.record("Download Stage", false, err.to_string());
-        finish_err(status, err.to_string(), gates, audit);
+        finish_err(status, err.to_string(), gates, audit, Vec::new(), None);
         return;
     }
 
-    // Collect every single downloaded file inside quarantine (strictly refusing symlinks & >max_bytes)
     let raw_files = match quarantine.collect_raw_files(max_bytes) {
         Ok(f) if !f.is_empty() => f,
         Ok(_) => {
-            let msg = "No downloadable media files were produced for this URL.".to_string();
+            let msg = "No downloadable media files were produced.".to_string();
             audit.record("Gate 5 · Quarantine Collect", false, &msg);
-            finish_err(JobStatus::Failed, msg, gates, audit);
+            finish_err(JobStatus::Failed, msg, gates, audit, Vec::new(), None);
             return;
         }
         Err(e) => {
             gates.quarantine = GateState::Failed;
             audit.record("Gate 5 · Quarantine Collect", false, e.to_string());
-            finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
+            finish_err(JobStatus::Blocked, e.to_string(), gates, audit, Vec::new(), None);
             return;
         }
     };
 
-    // ── VERIFY, SANITIZE, DEFENDER-SCAN & RELEASE EVERY SINGLE FILE! ──
+    match verify_sanitize_scan_release_batch(
+        &quarantine,
+        &raw_files,
+        &cfg.output_dir,
+        None,
+        req.mode,
+        &cfg,
+        &suite,
+        &cancel,
+        &mut gates,
+        &mut audit,
+        |st, pct, msg, g| emit_progress(st, pct, msg, g),
+    )
+    .await
+    {
+        Ok((released, blocked_count)) => {
+            gates.released = GateState::Passed;
+            let summary = format_release_summary(&released, blocked_count, 0);
+            let _ = tx.send(EngineEvent::JobFinished {
+                id: req.id,
+                status: JobStatus::Completed,
+                detail: summary,
+                gates,
+                audit,
+                released_files: released,
+                output_folder: Some(cfg.output_dir.clone()),
+            });
+            repaint();
+        }
+        Err((status, msg)) => {
+            finish_err(status, msg, gates, audit, Vec::new(), None);
+        }
+    }
+}
+
+/// Streams a multi-item playlist (10 songs, 20-episode season, or 238-episode complete series)
+/// ONE item at a time into `output_dir/<Sanitized_Playlist_Name>/` with zero-padded track numbering,
+/// automatic resume (skips already-saved numbered tracks), and per-item fault tolerance!
+#[allow(clippy::too_many_arguments)]
+async fn run_streaming_playlist_job(
+    req: &JobRequest,
+    parent_url: &str,
+    playlist_title: &str,
+    items: &[ProbedItem],
+    cfg: &AppConfig,
+    suite: &ToolSuite,
+    cancel: &Arc<AtomicBool>,
+    gates: &mut GateStrip,
+    audit: &mut SecurityAudit,
+    tx: &UnboundedSender<EngineEvent>,
+    repaint: &(impl Fn() + Send + Sync),
+) {
+    let total = items.len();
+    let pad_width = if total >= 1000 { 4 } else if total >= 100 { 3 } else { 2 };
+
+    // Create a clean, safe playlist subfolder inside `output_dir`
+    let folder_name = sanitize_folder_name(playlist_title);
+    let playlist_dir = cfg.output_dir.join(&folder_name);
+    if let Err(e) = std::fs::create_dir_all(&playlist_dir)
+        .map_err(SecurityError::from)
+        .and_then(|_| assert_not_symlink_or_reparse(&playlist_dir))
+    {
+        gates.quarantine = GateState::Failed;
+        audit.record("Playlist Folder", false, e.to_string());
+        let _ = tx.send(EngineEvent::JobFinished {
+            id: req.id,
+            status: JobStatus::Blocked,
+            detail: e.to_string(),
+            gates: gates.clone(),
+            audit: audit.clone(),
+            released_files: Vec::new(),
+            output_folder: None,
+        });
+        repaint();
+        return;
+    }
+
+    audit.record(
+        "Playlist Mode",
+        true,
+        format!("Streaming {total} items one-by-one into '{folder_name}'"),
+    );
+
+    let max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
+    let mut released_all: Vec<ReleasedFile> = Vec::new();
+    let mut skipped_existing = 0usize;
+    let mut failed_items = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            let summary = format!(
+                "Cancelled at {}/{total} · {} saved in {}",
+                idx + 1,
+                released_all.len(),
+                folder_name
+            );
+            let _ = tx.send(EngineEvent::JobFinished {
+                id: req.id,
+                status: JobStatus::Cancelled,
+                detail: summary,
+                gates: gates.clone(),
+                audit: audit.clone(),
+                released_files: released_all,
+                output_folder: Some(playlist_dir),
+            });
+            repaint();
+            return;
+        }
+
+        let num = idx + 1;
+        let prefix = format!("{num:0pad_width$}_");
+        let overall_base = idx as f32 / total as f32;
+        let overall_span = 1.0 / total as f32;
+
+        // Resume support: if numbered file `{prefix}*` already exists in playlist folder, skip cleanly!
+        if playlist_track_already_exists(&playlist_dir, &prefix) {
+            skipped_existing += 1;
+            let _ = tx.send(EngineEvent::JobUpdated {
+                id: req.id,
+                status: JobStatus::Downloading,
+                progress: (num as f32 / total as f32).clamp(0.0, 1.0),
+                detail: format!("[{num}/{total}] Already downloaded — skipping: {}", item.title),
+                gates: gates.clone(),
+            });
+            repaint();
+            continue;
+        }
+
+        // Validate each item URL via Gate 1 DNS SSRF guard
+        let valid_item_url = match validate_url_with_dns(&item.url).await {
+            Ok(u) => u,
+            Err(e) => {
+                failed_items += 1;
+                audit.record("Gate 1 · Item Blocked", false, format!("[{num}/{total}] {}: {e}", item.title));
+                continue;
+            }
+        };
+
+        // Fresh per-item quarantine sandbox -> immediately wiped after each episode!
+        gates.quarantine = GateState::Active;
+        let quarantine = match QuarantineJob::create(&cfg.output_dir) {
+            Ok(q) => {
+                gates.quarantine = GateState::Passed;
+                q
+            }
+            Err(e) => {
+                failed_items += 1;
+                audit.record("Gate 5 · Sandbox", false, format!("[{num}/{total}] {e}"));
+                continue;
+            }
+        };
+
+        let _ = tx.send(EngineEvent::JobUpdated {
+            id: req.id,
+            status: JobStatus::Downloading,
+            progress: overall_base,
+            detail: format!("[{num}/{total}] Downloading: {}", item.title),
+            gates: gates.clone(),
+        });
+        repaint();
+
+        let item_fetch = if matches!(item.kind, ProbedKind::Video | ProbedKind::Stream)
+            && !url_looks_like_direct_media(valid_item_url.as_str())
+        {
+            match download_ytdlp(
+                suite,
+                valid_item_url.as_str(),
+                quarantine.raw_dir(),
+                req.mode,
+                req.quality,
+                cfg.max_file_size_mb,
+                1,
+                true, // strictly single item per iteration!
+                false, // hashes already verified once at job start (re-verified in sanitizer if enabled)
+                cancel,
+                |p| {
+                    let _ = tx.send(EngineEvent::JobUpdated {
+                        id: req.id,
+                        status: JobStatus::Downloading,
+                        progress: (overall_base + p.percent * overall_span * 0.75).clamp(0.0, 1.0),
+                        detail: format!("[{num}/{total}] {} · {}", item.title, p.status_line),
+                        gates: gates.clone(),
+                    });
+                    repaint();
+                },
+            )
+            .await
+            {
+                Ok(YtdlpOutcome::Success) => Ok(()),
+                Ok(YtdlpOutcome::BlockedChallengeOrDrm(m)) => Err(SecurityError::BlockedUrl(m)),
+                Ok(YtdlpOutcome::UnsupportedSite(m)) | Ok(YtdlpOutcome::Failed(m)) => {
+                    Err(SecurityError::BlockedUrl(m))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            download_direct_media(
+                valid_item_url.as_str(),
+                Some(parent_url),
+                quarantine.raw_dir(),
+                max_bytes,
+                cancel,
+                |dp| {
+                    let frac = dp
+                        .total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| dp.downloaded_bytes as f32 / t as f32)
+                        .unwrap_or(0.5);
+                    let _ = tx.send(EngineEvent::JobUpdated {
+                        id: req.id,
+                        status: JobStatus::Downloading,
+                        progress: (overall_base + frac * overall_span * 0.75).clamp(0.0, 1.0),
+                        detail: format!("[{num}/{total}] {} · {:.1} MB", item.title, dp.downloaded_bytes as f64 / (1024.0 * 1024.0)),
+                        gates: gates.clone(),
+                    });
+                    repaint();
+                },
+            )
+            .await
+            .map(|_| ())
+        };
+
+        if let Err(e) = item_fetch {
+            if cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            failed_items += 1;
+            audit.record(
+                "Playlist Item Skipped",
+                false,
+                format!("[{num}/{total}] {}: {e}", item.title),
+            );
+            continue;
+        }
+
+        let Ok(raw_files) = quarantine.collect_raw_files(max_bytes) else {
+            failed_items += 1;
+            continue;
+        };
+        if raw_files.is_empty() {
+            failed_items += 1;
+            continue;
+        }
+
+        // Run Gates 2, 3, 6, 7 and IMMEDIATELY release this episode into `playlist_dir`!
+        let mut item_audit = SecurityAudit::default();
+        match verify_sanitize_scan_release_batch(
+            &quarantine,
+            &raw_files,
+            &playlist_dir,
+            Some(&prefix),
+            req.mode,
+            cfg,
+            suite,
+            cancel,
+            gates,
+            &mut item_audit,
+            |st, sub_pct, msg, g| {
+                let mapped = overall_base + (0.75 + 0.25 * sub_pct) * overall_span;
+                let _ = tx.send(EngineEvent::JobUpdated {
+                    id: req.id,
+                    status: st,
+                    progress: mapped.clamp(0.0, 1.0),
+                    detail: format!("[{num}/{total}] {msg}"),
+                    gates: g.clone(),
+                });
+                repaint();
+            },
+        )
+        .await
+        {
+            Ok((mut rel, _)) => {
+                released_all.append(&mut rel);
+            }
+            Err((_, msg)) => {
+                failed_items += 1;
+                audit.record(
+                    "Playlist Item Blocked",
+                    false,
+                    format!("[{num}/{total}] {}: {msg}", item.title),
+                );
+            }
+        }
+        // `quarantine` drops RIGHT HERE -> zero disk bloat even across 238 episodes!
+    }
+
+    if released_all.is_empty() && skipped_existing == 0 {
+        gates.released = GateState::Failed;
+        let _ = tx.send(EngineEvent::JobFinished {
+            id: req.id,
+            status: JobStatus::Failed,
+            detail: format!("0/{total} items downloaded ({failed_items} unavailable or blocked)"),
+            gates: gates.clone(),
+            audit: audit.clone(),
+            released_files: Vec::new(),
+            output_folder: Some(playlist_dir),
+        });
+        repaint();
+        return;
+    }
+
+    gates.released = GateState::Passed;
+    audit.record(
+        "Playlist Complete",
+        true,
+        format!(
+            "Saved {} new, {} already existed, {} skipped/failed in '{}'",
+            released_all.len(),
+            skipped_existing,
+            failed_items,
+            folder_name
+        ),
+    );
+    let summary = format!(
+        "Completed · {} saved{} in {}",
+        released_all.len() + skipped_existing,
+        if failed_items > 0 {
+            format!(" ({failed_items} unavailable)")
+        } else {
+            String::new()
+        },
+        folder_name
+    );
+
+    let _ = tx.send(EngineEvent::JobFinished {
+        id: req.id,
+        status: JobStatus::Completed,
+        detail: summary,
+        gates: gates.clone(),
+        audit: audit.clone(),
+        released_files: released_all,
+        output_folder: Some(playlist_dir),
+    });
+    repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_sanitize_scan_release_batch<F>(
+    quarantine: &QuarantineJob,
+    raw_files: &[PathBuf],
+    dest_dir: &Path,
+    filename_prefix: Option<&str>,
+    mode: DownloadMode,
+    cfg: &AppConfig,
+    suite: &ToolSuite,
+    cancel: &Arc<AtomicBool>,
+    gates: &mut GateStrip,
+    audit: &mut SecurityAudit,
+    mut on_step: F,
+) -> Result<(Vec<ReleasedFile>, usize), (JobStatus, String)>
+where
+    F: FnMut(JobStatus, f32, String, &GateStrip),
+{
     let total_items = raw_files.len();
     let mut released_files = Vec::with_capacity(total_items);
     let mut blocked_count = 0usize;
 
     for (idx, raw_path) in raw_files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            finish_err(JobStatus::Cancelled, "Cancelled by user".into(), gates, audit);
-            return;
+            return Err((JobStatus::Cancelled, "Cancelled by user".into()));
         }
 
-        let item_label = format!("[{}/{}]", idx + 1, total_items);
         let raw_name = raw_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -406,12 +799,11 @@ pub async fn execute_download_job(
             Ok(v) => v,
             Err(e) => {
                 blocked_count += 1;
-                audit.record("Gate 2 · Filename Allowlist", false, format!("{item_label} {raw_name}: {e}"));
+                audit.record("Gate 2 · Filename Allowlist", false, format!("{raw_name}: {e}"));
                 let _ = std::fs::remove_file(raw_path);
                 if total_items == 1 {
                     gates.magic_bytes = GateState::Failed;
-                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                    return;
+                    return Err((JobStatus::Blocked, e.to_string()));
                 }
                 continue;
             }
@@ -423,11 +815,11 @@ pub async fn execute_download_job(
 
         // GATE 3: Binary Magic-Byte & Polyglot Tail Inspection
         gates.magic_bytes = GateState::Active;
-        emit_progress(
+        on_step(
             JobStatus::Verifying,
-            0.68 + (0.08 * (idx as f32 / total_items as f32)),
-            format!("Gate 3 {item_label}: Inspecting binary magic bytes & polyglot tails..."),
-            &gates,
+            0.70 + (0.08 * (idx as f32 / total_items as f32)),
+            "Verifying magic bytes...".into(),
+            gates,
         );
 
         match verify_magic_bytes(raw_path, safe_ext) {
@@ -436,17 +828,16 @@ pub async fn execute_download_job(
                 audit.record(
                     "Gate 3 · Magic-Byte Check",
                     true,
-                    format!("{item_label} Verified genuine .{safe_ext} header (no PE/script/polyglot)"),
+                    format!("Verified genuine .{safe_ext} binary header"),
                 );
             }
             Err(e) => {
                 blocked_count += 1;
                 gates.magic_bytes = GateState::Failed;
-                audit.record("Gate 3 · Magic-Byte Check", false, format!("{item_label} {e}"));
+                audit.record("Gate 3 · Magic-Byte Check", false, e.to_string());
                 let _ = std::fs::remove_file(raw_path);
                 if total_items == 1 {
-                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                    return;
+                    return Err((JobStatus::Blocked, e.to_string()));
                 }
                 continue;
             }
@@ -454,21 +845,21 @@ pub async fn execute_download_job(
 
         // GATE 6: ffprobe Stream Check + FFmpeg Clean Remux / Pure-Rust Pixel Re-encode
         gates.sanitize = GateState::Active;
-        emit_progress(
+        on_step(
             JobStatus::Sanitizing,
-            0.76 + (0.10 * (idx as f32 / total_items as f32)),
-            format!("Gate 6 {item_label}: Sanitizing media (stripping metadata/attachments/polyglots)..."),
-            &gates,
+            0.78 + (0.10 * (idx as f32 / total_items as f32)),
+            "Sanitizing media...".into(),
+            gates,
         );
 
         let (clean_path, final_ext, sanitize_note) = match sanitize_media_file(
-            &suite,
+            suite,
             raw_path,
             quarantine.clean_dir(),
             &format!("{safe_stem}_{idx}"),
             safe_ext,
             kind,
-            req.mode,
+            mode,
             cfg.enable_ffmpeg_sanitize,
             cfg.enable_image_reencode,
             cfg.verify_tool_hashes,
@@ -477,62 +868,54 @@ pub async fn execute_download_job(
         {
             Ok(v) => {
                 gates.sanitize = GateState::Passed;
-                audit.record("Gate 6 · Active Sanitizer", true, format!("{item_label} {}", v.2));
+                audit.record("Gate 6 · Active Sanitizer", true, v.2.clone());
                 v
             }
             Err(e) => {
                 blocked_count += 1;
                 gates.sanitize = GateState::Failed;
-                audit.record("Gate 6 · Active Sanitizer", false, format!("{item_label} {e}"));
+                audit.record("Gate 6 · Active Sanitizer", false, e.to_string());
                 if total_items == 1 {
-                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                    return;
+                    return Err((JobStatus::Blocked, e.to_string()));
                 }
                 continue;
             }
         };
         let _ = sanitize_note;
 
-        // Post-sanitization magic-byte double-check
         if let Err(e) = verify_magic_bytes(&clean_path, &final_ext) {
             gates.sanitize = GateState::Failed;
-            audit.record("Gate 6 · Post-Sanitize Verify", false, format!("{item_label} {e}"));
+            audit.record("Gate 6 · Post-Sanitize Verify", false, e.to_string());
             let _ = std::fs::remove_file(&clean_path);
             if total_items == 1 {
-                finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                return;
+                return Err((JobStatus::Blocked, e.to_string()));
             }
             continue;
         }
 
-        // GATE 7: Native Windows Defender Real-Time Scan BEFORE release!
+        // GATE 7: Native Windows Defender Real-Time Scan BEFORE release
         gates.defender = GateState::Active;
         if cfg.enable_defender_scan {
-            emit_progress(
+            on_step(
                 JobStatus::Scanning,
-                0.88 + (0.09 * (idx as f32 / total_items as f32)),
-                format!("Gate 7 {item_label}: Scanning with Windows Defender (MpCmdRun)..."),
-                &gates,
+                0.90 + (0.08 * (idx as f32 / total_items as f32)),
+                "Scanning with Windows Defender...".into(),
+                gates,
             );
             match scan_file_with_defender(&clean_path).await {
                 Ok(def) => {
                     gates.defender = GateState::Passed;
-                    audit.record("Gate 7 · Windows Defender", true, format!("{item_label} {}", def.detail));
+                    audit.record("Gate 7 · Windows Defender", true, def.detail);
                 }
                 Err(e) => {
                     gates.defender = GateState::Failed;
-                    audit.record("Gate 7 · Windows Defender", false, format!("{item_label} {e}"));
-                    finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                    return;
+                    audit.record("Gate 7 · Windows Defender", false, e.to_string());
+                    return Err((JobStatus::Blocked, e.to_string()));
                 }
             }
         } else {
             gates.defender = GateState::Passed;
-            audit.record(
-                "Gate 7 · Windows Defender",
-                true,
-                format!("{item_label} Defender scan disabled by user setting"),
-            );
+            audit.record("Gate 7 · Windows Defender", true, "Disabled in settings");
         }
 
         let sha256 = compute_sha256(&clean_path).unwrap_or_default();
@@ -541,18 +924,20 @@ pub async fn execute_download_job(
         }
         let size_bytes = std::fs::metadata(&clean_path).map(|m| m.len()).unwrap_or(0);
 
-        // Final sanitized filename with final extension
-        let (final_safe_name, _) = match sanitize_filename(&format!("{safe_stem}.{final_ext}"), Some(&final_ext)) {
-            Ok(v) => v,
-            Err(e) => {
-                audit.record("Gate 2 · Final Filename", false, e.to_string());
-                finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                return;
-            }
+        let prefixed_stem = match filename_prefix {
+            Some(p) => format!("{p}{safe_stem}"),
+            None => safe_stem.to_string(),
         };
+        let (final_safe_name, _) =
+            match sanitize_filename(&format!("{prefixed_stem}.{final_ext}"), Some(&final_ext)) {
+                Ok(v) => v,
+                Err(e) => {
+                    audit.record("Gate 2 · Final Filename", false, e.to_string());
+                    return Err((JobStatus::Blocked, e.to_string()));
+                }
+            };
 
-        // ATOMIC RELEASE OUT OF QUARANTINE INTO OUTPUT FOLDER
-        match quarantine.release_clean_file(&clean_path, &cfg.output_dir, &final_safe_name) {
+        match quarantine.release_clean_file(&clean_path, dest_dir, &final_safe_name) {
             Ok(released_path) => {
                 let actual_name = released_path
                     .file_name()
@@ -568,67 +953,29 @@ pub async fn execute_download_job(
             Err(e) => {
                 gates.released = GateState::Failed;
                 audit.record("Gate 5 · Atomic Release", false, e.to_string());
-                finish_err(JobStatus::Blocked, e.to_string(), gates, audit);
-                return;
+                return Err((JobStatus::Blocked, e.to_string()));
             }
         }
     }
 
     if released_files.is_empty() {
         gates.released = GateState::Failed;
-        finish_err(
+        return Err((
             JobStatus::Blocked,
-            format!("All downloaded items ({blocked_count}) were blocked by security gates!"),
-            gates,
-            audit,
-        );
-        return;
+            format!("All items ({blocked_count}) were blocked by security checks"),
+        ));
     }
 
-    gates.released = GateState::Passed;
-    let summary = if released_files.len() == 1 {
-        let f = &released_files[0];
-        format!(
-            "Verified Safe · {} ({:.2} MB)",
-            f.filename,
-            f.size_bytes as f64 / (1024.0 * 1024.0)
-        )
-    } else {
-        let total_mb: f64 = released_files
-            .iter()
-            .map(|f| f.size_bytes as f64 / (1024.0 * 1024.0))
-            .sum();
-        if blocked_count > 0 {
-            format!(
-                "Verified Safe · {} files ({total_mb:.2} MB) · {blocked_count} suspicious blocked",
-                released_files.len()
-            )
-        } else {
-            format!(
-                "Verified Safe · {} files ({total_mb:.2} MB)",
-                released_files.len()
-            )
-        }
-    };
-
-    let _ = tx.send(EngineEvent::JobFinished {
-        id: req.id,
-        status: JobStatus::Completed,
-        detail: summary,
-        gates,
-        audit,
-        released_files,
-    });
-    repaint();
+    Ok((released_files, blocked_count))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_into_quarantine<F>(
+async fn fetch_single_into_quarantine<F>(
     req: &JobRequest,
     validated_url: &str,
     cfg: &AppConfig,
     tools: &ToolSuite,
-    raw_dir: &std::path::Path,
+    raw_dir: &Path,
     max_bytes: u64,
     cancel: &Arc<AtomicBool>,
     mut on_progress: F,
@@ -636,24 +983,14 @@ async fn fetch_into_quarantine<F>(
 where
     F: FnMut(f32, String),
 {
-    // Case A: User selected explicit items from Analyze panel
+    let single_only = req.playlist_scope == PlaylistScope::SingleItem;
+
     if let Some(items) = &req.selected_items {
         let chosen: Vec<&ProbedItem> = items.iter().filter(|i| i.selected).collect();
-        if chosen.is_empty() {
-            return Err(SecurityError::BlockedUrl(
-                "No media items selected for download".into(),
-            ));
-        }
-        let total = chosen.len();
-        for (i, item) in chosen.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(SecurityError::QuarantineViolation("Cancelled".into()));
-            }
-            let base_pct = i as f32 / total as f32;
-            let span = 1.0 / total as f32;
-
+        if let Some(item) = chosen.first() {
             if matches!(item.kind, ProbedKind::Stream)
-                || (!url_looks_like_direct_media(&item.url) && matches!(item.kind, ProbedKind::Video))
+                || (!url_looks_like_direct_media(&item.url)
+                    && matches!(item.kind, ProbedKind::Video))
             {
                 let res = download_ytdlp(
                     tools,
@@ -662,83 +999,48 @@ where
                     req.mode,
                     req.quality,
                     cfg.max_file_size_mb,
-                    cfg.max_gallery_items,
+                    1,
+                    true,
                     cfg.verify_tool_hashes,
                     cancel,
-                    |p| {
-                        on_progress(
-                            base_pct + p.percent * span,
-                            format!("[{}/{}] {}", i + 1, total, p.status_line),
-                        );
-                    },
+                    |p| on_progress(p.percent, p.status_line),
                 )
                 .await?;
                 match res {
-                    YtdlpOutcome::Success => continue,
+                    YtdlpOutcome::Success => return Ok(()),
                     YtdlpOutcome::BlockedChallengeOrDrm(msg) => {
                         return Err(SecurityError::BlockedUrl(msg));
                     }
-                    _ => {
-                        // Fallback to direct HTTP stream download
-                        let _ = download_direct_media(
-                            &item.url,
-                            Some(validated_url),
-                            raw_dir,
-                            max_bytes,
-                            cancel,
-                            |dp| {
-                                let frac = dp
-                                    .total_bytes
-                                    .filter(|&t| t > 0)
-                                    .map(|t| dp.downloaded_bytes as f32 / t as f32)
-                                    .unwrap_or(0.5);
-                                on_progress(
-                                    base_pct + frac * span,
-                                    format!(
-                                        "[{}/{}] Direct HTTP {:.1} MB ({:.1} MB/s)",
-                                        i + 1,
-                                        total,
-                                        dp.downloaded_bytes as f64 / (1024.0 * 1024.0),
-                                        dp.speed_bps / (1024.0 * 1024.0)
-                                    ),
-                                );
-                            },
-                        )
-                        .await?;
-                    }
+                    _ => {}
                 }
-            } else {
-                download_direct_media(
-                    &item.url,
-                    Some(validated_url),
-                    raw_dir,
-                    max_bytes,
-                    cancel,
-                    |dp| {
-                        let frac = dp
-                            .total_bytes
-                            .filter(|&t| t > 0)
-                            .map(|t| dp.downloaded_bytes as f32 / t as f32)
-                            .unwrap_or(0.5);
-                        on_progress(
-                            base_pct + frac * span,
-                            format!(
-                                "[{}/{}] Direct HTTP {:.1} MB ({:.1} MB/s)",
-                                i + 1,
-                                total,
-                                dp.downloaded_bytes as f64 / (1024.0 * 1024.0),
-                                dp.speed_bps / (1024.0 * 1024.0)
-                            ),
-                        );
-                    },
-                )
-                .await?;
             }
+            download_direct_media(
+                &item.url,
+                Some(validated_url),
+                raw_dir,
+                max_bytes,
+                cancel,
+                |dp| {
+                    let frac = dp
+                        .total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| dp.downloaded_bytes as f32 / t as f32)
+                        .unwrap_or(0.5);
+                    on_progress(
+                        frac,
+                        format!(
+                            "{:.1} MB ({:.1} MB/s)",
+                            dp.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                            dp.speed_bps / (1024.0 * 1024.0)
+                        ),
+                    );
+                },
+            )
+            .await?;
+            return Ok(());
         }
-        return Ok(());
     }
 
-    // Case B: Direct media file URL (e.g. https://site.com/clip.mp4 or photo.png)
     if url_looks_like_direct_media(validated_url) {
         download_direct_media(validated_url, None, raw_dir, max_bytes, cancel, |dp| {
             let frac = dp
@@ -749,7 +1051,7 @@ where
             on_progress(
                 frac,
                 format!(
-                    "Direct HTTP · {:.2} MB ({:.1} MB/s)",
+                    "{:.2} MB ({:.1} MB/s)",
                     dp.downloaded_bytes as f64 / (1024.0 * 1024.0),
                     dp.speed_bps / (1024.0 * 1024.0)
                 ),
@@ -759,9 +1061,7 @@ where
         return Ok(());
     }
 
-    // Case C: Image/Gallery mode -> Tier 2 (gallery-dl) first, then Tier 3 (Zero-JS Web Sniffer)
     if req.mode == DownloadMode::ImageOriginal {
-        on_progress(0.1, "Tier 2: Extracting images/gallery via gallery-dl...".into());
         match download_gallery(
             tools,
             validated_url,
@@ -769,9 +1069,7 @@ where
             cfg.max_gallery_items,
             cfg.verify_tool_hashes,
             cancel,
-            |count, _| {
-                on_progress(0.5, format!("Tier 2 · Downloaded {count} gallery item(s)..."));
-            },
+            |count, _| on_progress(0.5, format!("Downloaded {count} item(s)...")),
         )
         .await?
         {
@@ -792,8 +1090,6 @@ where
         }
     }
 
-    // Case D: Auto/Video/Audio/GIF -> Tier 1 (yt-dlp) -> Tier 2 (gallery-dl) -> Tier 3 (Web Sniffer)
-    on_progress(0.05, "Tier 1: Fetching media via hardened yt-dlp...".into());
     match download_ytdlp(
         tools,
         validated_url,
@@ -802,6 +1098,7 @@ where
         req.quality,
         cfg.max_file_size_mb,
         cfg.max_gallery_items,
+        single_only,
         cfg.verify_tool_hashes,
         cancel,
         |p| on_progress(p.percent, p.status_line),
@@ -809,16 +1106,10 @@ where
     .await?
     {
         YtdlpOutcome::Success => return Ok(()),
-        YtdlpOutcome::BlockedChallengeOrDrm(msg) => {
-            return Err(SecurityError::BlockedUrl(msg));
-        }
+        YtdlpOutcome::BlockedChallengeOrDrm(msg) => return Err(SecurityError::BlockedUrl(msg)),
         YtdlpOutcome::UnsupportedSite(_) | YtdlpOutcome::Failed(_) => {}
     }
 
-    on_progress(
-        0.15,
-        "Tier 2: Trying hardened gallery-dl for multi-item posts/images...".into(),
-    );
     if let GalleryOutcome::Success(_) = download_gallery(
         tools,
         validated_url,
@@ -826,9 +1117,7 @@ where
         cfg.max_gallery_items,
         cfg.verify_tool_hashes,
         cancel,
-        |count, _| {
-            on_progress(0.55, format!("Tier 2 · Downloaded {count} item(s)..."));
-        },
+        |count, _| on_progress(0.55, format!("Downloaded {count} item(s)...")),
     )
     .await?
     {
@@ -854,7 +1143,7 @@ async fn fallback_web_sniffer_download<F>(
     req: &JobRequest,
     cfg: &AppConfig,
     tools: &ToolSuite,
-    raw_dir: &std::path::Path,
+    raw_dir: &Path,
     max_bytes: u64,
     cancel: &Arc<AtomicBool>,
     mut on_progress: F,
@@ -862,11 +1151,12 @@ async fn fallback_web_sniffer_download<F>(
 where
     F: FnMut(f32, String),
 {
-    on_progress(
-        0.2,
-        "Tier 3: Scanning page safely via Zero-JS Web Sniffer...".into(),
-    );
     let probed = sniff_webpage_media(validated_url).await?;
+    let cap = if cfg.max_gallery_items == 0 {
+        50
+    } else {
+        cfg.max_gallery_items.min(50)
+    };
     let targets: Vec<&ProbedItem> = probed
         .items
         .iter()
@@ -877,13 +1167,12 @@ where
                 i.selected
             }
         })
-        .take(cfg.max_gallery_items.min(30))
+        .take(cap)
         .collect();
 
     if targets.is_empty() {
         return Err(SecurityError::BlockedUrl(
-            "No downloadable media found on this page (Tip: click Analyze first to inspect page assets)."
-                .into(),
+            "No downloadable media found on this page.".into(),
         ));
     }
 
@@ -903,6 +1192,7 @@ where
                 req.quality,
                 cfg.max_file_size_mb,
                 1,
+                true,
                 cfg.verify_tool_hashes,
                 cancel,
                 |p| on_progress(base_pct, format!("[{}/{}] {}", idx + 1, total, p.status_line)),
@@ -921,7 +1211,7 @@ where
                 on_progress(
                     base_pct,
                     format!(
-                        "Tier 3 [{}/{}] · {:.2} MB",
+                        "[{}/{}] {:.2} MB",
                         idx + 1,
                         total,
                         dp.downloaded_bytes as f64 / (1024.0 * 1024.0)
@@ -938,10 +1228,82 @@ where
 
     if !downloaded_any {
         return Err(SecurityError::BlockedContent(
-            "All candidate media URLs on the page were rejected or failed download.".into(),
+            "All candidate media URLs were rejected or failed download.".into(),
         ));
     }
     Ok(())
+}
+
+fn url_looks_like_playlist(url_str: &str) -> bool {
+    let lower = url_str.to_ascii_lowercase();
+    lower.contains("list=")
+        || lower.contains("/playlist")
+        || lower.contains("/sets/")
+        || lower.contains("/album/")
+}
+
+fn sanitize_folder_name(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .filter(|&c| !c.is_control())
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '.' => '_',
+            _ => c,
+        })
+        .collect();
+    out = out.trim().trim_matches(['_', ' ', '.']).to_string();
+    if out.is_empty() {
+        out = "Playlist".to_string();
+    }
+    if out.chars().count() > 64 {
+        out = out.chars().take(64).collect();
+        out = out.trim_end_matches(['_', ' ', '.']).to_string();
+    }
+    out
+}
+
+fn playlist_track_already_exists(dir: &Path, prefix: &str) -> bool {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && meta.len() > 1024
+                && let Some(name) = entry.file_name().to_str()
+                && name.starts_with(prefix)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_release_summary(
+    released: &[ReleasedFile],
+    blocked_count: usize,
+    skipped_count: usize,
+) -> String {
+    if released.len() == 1 {
+        let f = &released[0];
+        format!(
+            "{} ({:.2} MB)",
+            f.filename,
+            f.size_bytes as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        let total_mb: f64 = released
+            .iter()
+            .map(|f| f.size_bytes as f64 / (1024.0 * 1024.0))
+            .sum();
+        let mut s = format!("{} files ({total_mb:.2} MB)", released.len());
+        if skipped_count > 0 {
+            s.push_str(&format!(" · {skipped_count} existing"));
+        }
+        if blocked_count > 0 {
+            s.push_str(&format!(" · {blocked_count} blocked"));
+        }
+        s
+    }
 }
 
 #[cfg(test)]
@@ -960,7 +1322,9 @@ mod tests {
             url: "http://127.0.0.1:8080/secret_admin.mp4".into(),
             mode: DownloadMode::AutoBest,
             quality: VideoQuality::Best,
+            playlist_scope: PlaylistScope::FullPlaylist,
             selected_items: None,
+            playlist_title: None,
         };
 
         execute_download_job(req, cfg, None, cancel, tx, || {}).await;
@@ -988,7 +1352,9 @@ mod tests {
             url: "--exec=calc.exe".into(),
             mode: DownloadMode::AutoBest,
             quality: VideoQuality::Best,
+            playlist_scope: PlaylistScope::FullPlaylist,
             selected_items: None,
+            playlist_title: None,
         };
 
         execute_download_job(req, cfg, None, cancel, tx, || {}).await;
@@ -1017,7 +1383,9 @@ mod tests {
             url: "https://httpbin.org/image/png".into(),
             mode: DownloadMode::ImageOriginal,
             quality: VideoQuality::Best,
+            playlist_scope: PlaylistScope::SingleItem,
             selected_items: None,
+            playlist_title: None,
         };
 
         execute_download_job(req, cfg, Some(suite), cancel, tx, || {}).await;
@@ -1057,5 +1425,12 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_out);
     }
-}
 
+    #[test]
+    fn detects_youtube_and_music_playlist_urls() {
+        assert!(url_looks_like_playlist("https://www.youtube.com/playlist?list=PL123456"));
+        assert!(url_looks_like_playlist("https://music.youtube.com/playlist?list=OLAK5uy_abc"));
+        assert!(url_looks_like_playlist("https://www.youtube.com/watch?v=abc&list=PLxyz"));
+        assert!(!url_looks_like_playlist("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    }
+}

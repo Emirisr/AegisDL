@@ -6,7 +6,7 @@ mod security;
 mod ui;
 
 use std::sync::Arc;
-use ui::theme::build_app_icon;
+use ui::theme::load_window_icon;
 use ui::AegisApp;
 
 fn main() -> eframe::Result<()> {
@@ -19,10 +19,10 @@ fn main() -> eframe::Result<()> {
     );
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("AegisDL — Zero-Trust Universal Media Downloader")
-        .with_inner_size([1060.0, 740.0])
-        .with_min_inner_size([860.0, 580.0])
-        .with_icon(Arc::new(build_app_icon()));
+        .with_title("AegisDL")
+        .with_inner_size([1040.0, 720.0])
+        .with_min_inner_size([860.0, 560.0])
+        .with_icon(Arc::new(load_window_icon()));
 
     let options = eframe::NativeOptions {
         viewport,

@@ -1,6 +1,6 @@
 pub mod theme;
 
-use crate::config::{AppConfig, DownloadMode, VideoQuality};
+use crate::config::{AppConfig, DownloadMode, PlaylistScope, VideoQuality};
 use crate::engine::{
     analyze_url, execute_download_job, DownloadJobView, EngineEvent, GateState, GateStrip,
     JobRequest, JobStatus, ProbedKind, ProbedMedia,
@@ -14,7 +14,7 @@ use crate::ui::theme::{
     TEXT_PRIMARY, WARN_BG, WARN_BORDER, WARN_TEXT,
 };
 use chrono::Local;
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,19 +24,27 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Download,
-    Security,
+    Settings,
 }
+
+const TAB_SIZE: Vec2 = Vec2::new(108.0, 32.0);
+const ACTION_BTN_SIZE: Vec2 = Vec2::new(98.0, 36.0);
+const CONTROL_COMBO_WIDTH: f32 = 176.0;
+const FILTER_BTN_SIZE: Vec2 = Vec2::new(76.0, 26.0);
+const CARD_BTN_SIZE: Vec2 = Vec2::new(76.0, 26.0);
 
 pub struct AegisApp {
     rt: Arc<Runtime>,
     cfg: AppConfig,
     tools: Result<ToolSuite, String>,
     defender_path: Option<String>,
+    logo_tex: TextureHandle,
     tab: ActiveTab,
 
     url_input: String,
     mode: DownloadMode,
     quality: VideoQuality,
+    playlist_scope: PlaylistScope,
 
     analyzing: bool,
     analyze_error: Option<String>,
@@ -54,6 +62,7 @@ pub struct AegisApp {
 impl AegisApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
         theme::apply_matte_obsidian_theme(&cc.egui_ctx);
+        let logo_tex = theme::load_header_icon_texture(&cc.egui_ctx);
         let cfg = AppConfig::load();
         let tools = ToolSuite::discover_and_verify(cfg.verify_tool_hashes)
             .map_err(|e| e.to_string());
@@ -62,16 +71,19 @@ impl AegisApp {
 
         let mode = cfg.default_mode;
         let quality = cfg.default_quality;
+        let playlist_scope = cfg.default_playlist_scope;
 
         Self {
             rt,
             cfg,
             tools,
             defender_path,
+            logo_tex,
             tab: ActiveTab::Download,
             url_input: String::new(),
             mode,
             quality,
+            playlist_scope,
             analyzing: false,
             analyze_error: None,
             probed: None,
@@ -121,16 +133,22 @@ impl AegisApp {
                     gates,
                     audit,
                     released_files,
+                    output_folder,
                 } => {
                     self.cancel_flags.remove(&id);
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         job.status = status;
-                        job.progress = if status == JobStatus::Completed { 1.0 } else { job.progress };
+                        job.progress = if status == JobStatus::Completed {
+                            1.0
+                        } else {
+                            job.progress
+                        };
                         job.detail = detail;
                         job.gates = gates;
                         job.audit = audit;
                         job.released_files = released_files;
-                        if matches!(status, JobStatus::Blocked | JobStatus::Failed) {
+                        job.output_folder = output_folder;
+                        if matches!(status, JobStatus::Blocked) {
                             job.expanded = true;
                         }
                     }
@@ -166,10 +184,13 @@ impl AegisApp {
             return;
         }
 
-        let selected_items = if selected_only {
-            self.probed.as_ref().map(|p| p.items.clone())
+        let (selected_items, playlist_title) = if selected_only {
+            (
+                self.probed.as_ref().map(|p| p.items.clone()),
+                self.probed.as_ref().map(|p| p.title.clone()),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let id = self.next_job_id;
@@ -187,10 +208,11 @@ impl AegisApp {
                 quality: self.quality,
                 status: JobStatus::Queued,
                 progress: 0.0,
-                detail: "Queued for 7-Gate Zero-Trust Pipeline...".into(),
+                detail: "Starting...".into(),
                 gates: GateStrip::default(),
                 audit: SecurityAudit::default(),
                 released_files: Vec::new(),
+                output_folder: None,
                 created_at: Local::now(),
                 expanded: false,
             },
@@ -201,7 +223,9 @@ impl AegisApp {
             url,
             mode: self.mode,
             quality: self.quality,
+            playlist_scope: self.playlist_scope,
             selected_items,
+            playlist_title,
         };
         let cfg = self.cfg.clone();
         let tools = self.tools.as_ref().ok().cloned();
@@ -222,13 +246,10 @@ impl AegisApp {
         self.defender_path = locate_mpcmdrun().map(|p| p.display().to_string());
         match &self.tools {
             Ok(_) => {
-                self.status_banner = Some((
-                    "All 4 tool binaries passed SHA-256 integrity verification.".into(),
-                    true,
-                ));
+                self.status_banner = Some(("All 4 binaries verified (SHA-256).".into(), true));
             }
             Err(e) => {
-                self.status_banner = Some((format!("Integrity failure: {e}"), false));
+                self.status_banner = Some((e.clone(), false));
             }
         }
     }
@@ -238,46 +259,65 @@ impl eframe::App for AegisApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
 
-        // Top Header Bar
+        // Clean, Symmetric Top Header Bar (zero redundant badges/slogans)
         egui::TopBottomPanel::top("aegis_top_bar")
             .frame(
                 Frame::NONE
                     .fill(BG_SURFACE)
-                    .inner_margin(Margin::symmetric(20, 12))
+                    .inner_margin(Margin::symmetric(24, 12))
                     .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand Title
+                    ui.add(
+                        egui::Image::new(&self.logo_tex)
+                            .fit_to_exact_size(Vec2::splat(24.0)),
+                    );
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new("AegisDL")
-                            .size(19.0)
+                            .size(18.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(4.0);
-                    pill_badge(ui, "7-GATE ZERO-TRUST", ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY);
 
-                    ui.add_space(16.0);
+                    ui.add_space(20.0);
+                    // Strictly symmetric equal-width tab pair (108x32 each)
                     tab_button(ui, "Download", self.tab == ActiveTab::Download, || {
                         self.tab = ActiveTab::Download;
                     });
-                    tab_button(ui, "Security & Settings", self.tab == ActiveTab::Security, || {
-                        self.tab = ActiveTab::Security;
+                    tab_button(ui, "Settings", self.tab == ActiveTab::Settings, || {
+                        self.tab = ActiveTab::Settings;
                     });
 
+                    // Quiet minimal right-side health indicator (tooltip carries details)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Live integrity + Defender status pill
-                        if self.tools.is_ok() && (!self.cfg.enable_defender_scan || self.defender_path.is_some()) {
-                            pill_badge(ui, "SHIELD ACTIVE · SHA-256 OK", SAFE_BG, SAFE_BORDER, SAFE_TEXT);
+                        let ok = self.tools.is_ok()
+                            && (!self.cfg.enable_defender_scan || self.defender_path.is_some());
+                        let (label, color, tip) = if ok {
+                            (
+                                "Protected",
+                                SAFE_TEXT,
+                                "All security gates & tool SHA-256 hashes verified",
+                            )
                         } else {
-                            pill_badge(ui, "ACTION REQUIRED", DANGER_BG, DANGER_BORDER, DANGER_TEXT);
-                        }
+                            (
+                                "Check Tools",
+                                DANGER_TEXT,
+                                "Open Settings to verify media tools or Windows Defender",
+                            )
+                        };
+                        let resp = ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).size(12.5).color(TEXT_MUTED));
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, color);
+                        });
+                        resp.response.on_hover_text(tip);
                     });
                 });
             });
 
-        // Main Content Canvas
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
@@ -289,7 +329,7 @@ impl eframe::App for AegisApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
                         ActiveTab::Download => self.render_download_tab(ctx, ui),
-                        ActiveTab::Security => self.render_security_tab(ui),
+                        ActiveTab::Settings => self.render_settings_tab(ui),
                     });
             });
     }
@@ -297,18 +337,13 @@ impl eframe::App for AegisApp {
 
 impl AegisApp {
     fn render_download_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        // Show tool error banner if binaries are missing/tampered
         let mut trigger_reverify = false;
         if let Err(ref err) = self.tools {
             card_frame(DANGER_BG, DANGER_BORDER).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Tool Integrity Alert: {err}"))
-                            .color(DANGER_TEXT)
-                            .strong(),
-                    );
+                    ui.label(RichText::new(err).color(DANGER_TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Re-check").clicked() {
+                        if ui.add_sized(CARD_BTN_SIZE, egui::Button::new("Retry")).clicked() {
                             trigger_reverify = true;
                         }
                     });
@@ -320,29 +355,27 @@ impl AegisApp {
             self.reverify_tools();
         }
 
-        // 1) HERO URL INPUT & OPTIONS CARD
+        // 1) URL INPUT & SYMMETRIC CONTROLS CARD
         card_frame(BG_SURFACE, BORDER_HAIRLINE).show(ui, |ui| {
-            ui.label(
-                RichText::new("Universal Media URL")
-                    .size(13.0)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(2.0);
-
             let mut enter_pressed = false;
             ui.horizontal(|ui| {
-                let avail = (ui.available_width() - 320.0).max(220.0);
+                // 3 identical 98x36 buttons + 3x10px spacing = 324px reserved
+                let input_w = (ui.available_width() - 324.0).max(240.0);
                 let resp = ui.add_sized(
-                    Vec2::new(avail, 36.0),
+                    Vec2::new(input_w, ACTION_BTN_SIZE.y),
                     egui::TextEdit::singleline(&mut self.url_input)
-                        .hint_text("Paste any link (YouTube, Reddit, X, news, municipal sites, direct video/image)...")
+                        .hint_text("Paste URL or playlist...")
                         .margin(Margin::symmetric(12, 8)),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     enter_pressed = true;
                 }
 
-                if ui.add_sized(Vec2::new(66.0, 36.0), egui::Button::new("Paste")).clicked() {
+                // Exact equal-size 98x36 button group: Paste | Analyze | Download
+                if ui
+                    .add_sized(ACTION_BTN_SIZE, egui::Button::new("Paste"))
+                    .clicked()
+                {
                     if let Ok(clip) = read_windows_clipboard_text()
                         && !clip.trim().is_empty()
                     {
@@ -350,32 +383,27 @@ impl AegisApp {
                     }
                 }
 
-                let analyze_label = if self.analyzing { "Scanning..." } else { "Analyze" };
-                let analyze_btn = egui::Button::new(analyze_label);
+                let analyze_lbl = if self.analyzing { "Scanning" } else { "Analyze" };
+                let can_analyze = !self.analyzing && !self.url_input.trim().is_empty();
                 if ui
-                    .add_sized(
-                        Vec2::new(82.0, 36.0),
-                        analyze_btn,
+                    .add_enabled(
+                        can_analyze,
+                        egui::Button::new(analyze_lbl).min_size(ACTION_BTN_SIZE),
                     )
-                    .on_hover_text("Safely inspect media items on any webpage without executing JavaScript")
                     .clicked()
-                    && !self.analyzing
-                    && !self.url_input.trim().is_empty()
                 {
                     self.start_analyze(ctx);
                 }
 
                 let dl_btn = egui::Button::new(
-                    RichText::new("Safe Download").strong().color(TEXT_PRIMARY),
+                    RichText::new("Download").strong().color(TEXT_PRIMARY),
                 )
                 .fill(ACCENT_FILL)
-                .stroke(Stroke::new(1.0_f32, ACCENT_BORDER));
+                .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
+                .min_size(ACTION_BTN_SIZE);
 
                 if ui
-                    .add_enabled(
-                        !self.url_input.trim().is_empty() && self.tools.is_ok(),
-                        dl_btn.min_size(Vec2::new(136.0, 36.0)),
-                    )
+                    .add_enabled(!self.url_input.trim().is_empty() && self.tools.is_ok(), dl_btn)
                     .clicked()
                 {
                     self.start_download(ctx, false);
@@ -388,14 +416,14 @@ impl AegisApp {
 
             ui.add_space(10.0);
             ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
-            // Compact Format, Quality & Output Row
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Format").color(TEXT_MUTED).size(13.0));
+            // Strictly Symmetric Controls Row: Format (176px) | Quality (176px) | Playlist (132px) | Open (76px)
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Format").color(TEXT_MUTED).size(12.5));
                 egui::ComboBox::from_id_salt("mode_combo")
                     .selected_text(self.mode.label())
-                    .width(175.0)
+                    .width(CONTROL_COMBO_WIDTH)
                     .show_ui(ui, |ui| {
                         for m in DownloadMode::ALL {
                             if ui.selectable_value(&mut self.mode, m, m.label()).changed() {
@@ -405,43 +433,60 @@ impl AegisApp {
                         }
                     });
 
-                ui.add_space(14.0);
-                let show_quality = matches!(
+                ui.add_space(10.0);
+                let quality_active = matches!(
                     self.mode,
                     DownloadMode::AutoBest | DownloadMode::VideoMp4 | DownloadMode::Gif
                 );
-                if show_quality {
-                    ui.label(RichText::new("Quality").color(TEXT_MUTED).size(13.0));
+                ui.label(RichText::new("Quality").color(TEXT_MUTED).size(12.5));
+                ui.add_enabled_ui(quality_active, |ui| {
                     egui::ComboBox::from_id_salt("quality_combo")
                         .selected_text(self.quality.label())
-                        .width(165.0)
+                        .width(CONTROL_COMBO_WIDTH)
                         .show_ui(ui, |ui| {
                             for q in VideoQuality::ALL {
-                                if ui.selectable_value(&mut self.quality, q, q.label()).changed() {
+                                if ui
+                                    .selectable_value(&mut self.quality, q, q.label())
+                                    .changed()
+                                {
                                     self.cfg.default_quality = q;
                                     self.cfg.save();
                                 }
                             }
                         });
-                }
+                });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Playlist").color(TEXT_MUTED).size(12.5));
+                egui::ComboBox::from_id_salt("playlist_combo")
+                    .selected_text(self.playlist_scope.label())
+                    .width(126.0)
+                    .show_ui(ui, |ui| {
+                        for p in PlaylistScope::ALL {
+                            if ui
+                                .selectable_value(&mut self.playlist_scope, p, p.label())
+                                .changed()
+                            {
+                                self.cfg.default_playlist_scope = p;
+                                self.cfg.save();
+                            }
+                        }
+                    });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Open Folder").clicked() {
+                    if ui
+                        .add_sized(Vec2::new(76.0, 30.0), egui::Button::new("Folder"))
+                        .on_hover_text(self.cfg.output_dir.display().to_string())
+                        .clicked()
+                    {
                         let _ = std::fs::create_dir_all(&self.cfg.output_dir);
                         let _ = open::that(&self.cfg.output_dir);
                     }
-                    let dir_display = truncate_path(&self.cfg.output_dir.display().to_string(), 38);
-                    ui.label(
-                        RichText::new(dir_display)
-                            .monospace()
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                    );
                 });
             });
         });
 
-        // 2) ANALYZE ERROR OR DETECTED MEDIA PICKER
+        // 2) ANALYZE ERROR OR DETECTED MEDIA / PLAYLIST PICKER
         if let Some(ref err) = self.analyze_error {
             ui.add_space(12.0);
             card_frame(DANGER_BG, DANGER_BORDER).show(ui, |ui| {
@@ -456,14 +501,16 @@ impl AegisApp {
             card_frame(BG_SURFACE, ACCENT_BORDER).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Detected Media · {}", probed.title))
+                        RichText::new(format!("{} ({} items)", probed.title, probed.items.len()))
                             .strong()
-                            .size(14.5)
+                            .size(14.0)
                             .color(TEXT_PRIMARY),
                     );
-                    pill_badge(ui, &probed.extractor, BG_ELEVATED, BORDER_HAIRLINE, TEXT_MUTED);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        if ui
+                            .add_sized(FILTER_BTN_SIZE, egui::Button::new("Close"))
+                            .clicked()
+                        {
                             clear_probed = true;
                         }
                     });
@@ -471,23 +518,26 @@ impl AegisApp {
 
                 ui.add_space(6.0);
                 let selected_count = probed.items.iter().filter(|i| i.selected).count();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Select All").clicked() {
+                ui.horizontal(|ui| {
+                    // Symmetric 76x26 filter group
+                    if ui.add_sized(FILTER_BTN_SIZE, egui::Button::new("All")).clicked() {
                         for item in &mut probed.items {
                             item.selected = true;
                         }
                     }
-                    if ui.small_button("Videos/Streams").clicked() {
+                    if ui.add_sized(FILTER_BTN_SIZE, egui::Button::new("Video")).clicked() {
                         for item in &mut probed.items {
-                            item.selected = matches!(item.kind, ProbedKind::Video | ProbedKind::Stream);
+                            item.selected =
+                                matches!(item.kind, ProbedKind::Video | ProbedKind::Stream);
                         }
                     }
-                    if ui.small_button("Images/GIFs").clicked() {
+                    if ui.add_sized(FILTER_BTN_SIZE, egui::Button::new("Images")).clicked() {
                         for item in &mut probed.items {
-                            item.selected = matches!(item.kind, ProbedKind::Image | ProbedKind::AnimatedImage);
+                            item.selected =
+                                matches!(item.kind, ProbedKind::Image | ProbedKind::AnimatedImage);
                         }
                     }
-                    if ui.small_button("None").clicked() {
+                    if ui.add_sized(FILTER_BTN_SIZE, egui::Button::new("None")).clicked() {
                         for item in &mut probed.items {
                             item.selected = false;
                         }
@@ -495,12 +545,13 @@ impl AegisApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
-                            RichText::new(format!("Download Selected ({selected_count})"))
+                            RichText::new(format!("Download ({selected_count})"))
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         )
                         .fill(ACCENT_FILL)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_BORDER));
+                        .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
+                        .min_size(Vec2::new(132.0, 26.0));
                         if ui.add_enabled(selected_count > 0, btn).clicked() {
                             trigger_selected_download = true;
                         }
@@ -510,11 +561,17 @@ impl AegisApp {
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical()
                     .id_salt("probed_items_scroll")
-                    .max_height(200.0)
+                    .max_height(210.0)
                     .show(ui, |ui| {
-                        for item in &mut probed.items {
+                        for (idx, item) in probed.items.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut item.selected, "");
+                                ui.label(
+                                    RichText::new(format!("{:03}", idx + 1))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_DIM),
+                                );
                                 let (bg, brd, txt) = match item.kind {
                                     ProbedKind::Stream | ProbedKind::Video => {
                                         (ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY)
@@ -524,12 +581,9 @@ impl AegisApp {
                                     ProbedKind::Image => (BG_ELEVATED, BORDER_HAIRLINE, TEXT_MUTED),
                                 };
                                 pill_badge(ui, item.kind.badge(), bg, brd, txt);
-                                ui.label(RichText::new(&item.title).color(TEXT_PRIMARY));
                                 ui.label(
-                                    RichText::new(truncate_str(&item.url, 56))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(TEXT_DIM),
+                                    RichText::new(truncate_str(&item.title, 76))
+                                        .color(TEXT_PRIMARY),
                                 );
                             });
                         }
@@ -543,27 +597,38 @@ impl AegisApp {
             self.probed = None;
         }
 
-        // 3) QUEUE & 7-GATE AUDIT FEED
+        // 3) QUEUE SECTION
         ui.add_space(18.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Downloads & Security Audit ({})", self.jobs.len()))
-                    .size(14.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
+            let heading = if self.jobs.is_empty() {
+                "Downloads".to_string()
+            } else {
+                format!("Downloads ({})", self.jobs.len())
+            };
+            ui.label(RichText::new(heading).size(14.0).strong().color(TEXT_PRIMARY));
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has_finished = self.jobs.iter().any(|j| {
                     matches!(
                         j.status,
-                        JobStatus::Completed | JobStatus::Blocked | JobStatus::Failed | JobStatus::Cancelled
+                        JobStatus::Completed
+                            | JobStatus::Blocked
+                            | JobStatus::Failed
+                            | JobStatus::Cancelled
                     )
                 });
-                if has_finished && ui.small_button("Clear Finished").clicked() {
+                if has_finished
+                    && ui
+                        .add_sized(CARD_BTN_SIZE, egui::Button::new("Clear"))
+                        .clicked()
+                {
                     self.jobs.retain(|j| {
                         !matches!(
                             j.status,
-                            JobStatus::Completed | JobStatus::Blocked | JobStatus::Failed | JobStatus::Cancelled
+                            JobStatus::Completed
+                                | JobStatus::Blocked
+                                | JobStatus::Failed
+                                | JobStatus::Cancelled
                         )
                     });
                 }
@@ -574,25 +639,9 @@ impl AegisApp {
         if self.jobs.is_empty() {
             card_frame(BG_SURFACE, BORDER_HAIRLINE).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(20.0);
-                    ui.label(
-                        RichText::new("Zero-Trust Media Pipeline Ready")
-                            .size(16.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Every file passes 7 automated security gates before touching your Downloads folder:\n1. URL & DNS SSRF Guard  ·  2. SHA-256 Tool Lock  ·  3. UUID Quarantine  ·  4. Magic-Byte Check\n5. FFmpeg / Pixel Sanitizer  ·  6. Windows Defender Live Scan  ·  7. Atomic Safe Release",
-                            )
-                            .size(13.0)
-                            .color(TEXT_MUTED),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(20.0);
+                    ui.add_space(36.0);
+                    ui.label(RichText::new("No downloads yet.").size(13.5).color(TEXT_DIM));
+                    ui.add_space(36.0);
                 });
             });
             return;
@@ -613,14 +662,14 @@ impl AegisApp {
                     pill_badge(ui, badge_txt, bg, brd, fg);
 
                     ui.label(
-                        RichText::new(truncate_str(&job.url, 68))
+                        RichText::new(truncate_str(&job.url, 64))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(job.created_at.format("%H:%M:%S").to_string())
+                            RichText::new(job.created_at.format("%H:%M").to_string())
                                 .monospace()
                                 .size(11.5)
                                 .color(TEXT_DIM),
@@ -634,20 +683,34 @@ impl AegisApp {
                                 | JobStatus::Sanitizing
                                 | JobStatus::Scanning
                         ) {
-                            if ui.small_button("Cancel").clicked() {
+                            if ui
+                                .add_sized(CARD_BTN_SIZE, egui::Button::new("Cancel"))
+                                .clicked()
+                            {
                                 cancel_job_id = Some(job.id);
                             }
                         } else {
-                            let toggle_lbl = if job.expanded { "Hide Audit" } else { "Audit Log" };
-                            if ui.small_button(toggle_lbl).clicked() {
+                            let toggle_lbl = if job.expanded { "Hide" } else { "Details" };
+                            if ui
+                                .add_sized(CARD_BTN_SIZE, egui::Button::new(toggle_lbl))
+                                .clicked()
+                            {
                                 job.expanded = !job.expanded;
                             }
-                            if let Some(first) = job.released_files.first()
-                                && ui.small_button("Open Folder").clicked()
+                            let target_folder = job
+                                .output_folder
+                                .clone()
+                                .or_else(|| {
+                                    job.released_files
+                                        .first()
+                                        .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
+                                });
+                            if let Some(folder) = target_folder
+                                && ui
+                                    .add_sized(CARD_BTN_SIZE, egui::Button::new("Folder"))
+                                    .clicked()
                             {
-                                if let Some(parent) = first.path.parent() {
-                                    let _ = open::that(parent);
-                                }
+                                let _ = open::that(folder);
                             }
                         }
                     });
@@ -656,7 +719,7 @@ impl AegisApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(&job.detail)
-                        .size(13.0)
+                        .size(12.5)
                         .color(match job.status {
                             JobStatus::Blocked => DANGER_TEXT,
                             JobStatus::Completed => SAFE_TEXT,
@@ -665,32 +728,22 @@ impl AegisApp {
                         }),
                 );
 
-                // Progress bar during active work
                 if !matches!(
                     job.status,
-                    JobStatus::Completed | JobStatus::Blocked | JobStatus::Failed | JobStatus::Cancelled
+                    JobStatus::Completed
+                        | JobStatus::Blocked
+                        | JobStatus::Failed
+                        | JobStatus::Cancelled
                 ) {
                     ui.add_space(6.0);
                     ui.add(
                         egui::ProgressBar::new(job.progress.clamp(0.0, 1.0))
-                            .desired_height(6.0)
+                            .desired_height(5.0)
                             .fill(ACCENT_SLATE),
                     );
                 }
 
-                // 7-Gate Live Security Strip
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    gate_chip(ui, "1.URL/SSRF", job.gates.url_ssrf);
-                    gate_chip(ui, "2.Tool SHA", job.gates.integrity);
-                    gate_chip(ui, "3.Sandbox", job.gates.quarantine);
-                    gate_chip(ui, "4.Magic", job.gates.magic_bytes);
-                    gate_chip(ui, "5.Sanitize", job.gates.sanitize);
-                    gate_chip(ui, "6.Defender", job.gates.defender);
-                    gate_chip(ui, "7.Released", job.gates.released);
-                });
-
-                // Expandable full audit trail + SHA-256 hashes
+                // Detailed security gates & SHA-256 log stay tucked inside `Details`
                 if job.expanded {
                     ui.add_space(8.0);
                     Frame::NONE
@@ -699,40 +752,79 @@ impl AegisApp {
                         .inner_margin(Margin::same(10))
                         .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
                         .show(ui, |ui| {
-                            for check in &job.audit.checks {
-                                ui.horizontal_wrapped(|ui| {
-                                    let (sym, col) = if check.passed {
-                                        ("PASS", SAFE_TEXT)
-                                    } else {
-                                        ("BLOCK", DANGER_TEXT)
-                                    };
-                                    ui.label(RichText::new(sym).monospace().strong().size(11.5).color(col));
-                                    ui.label(RichText::new(check.gate).strong().size(12.0).color(TEXT_PRIMARY));
-                                    ui.label(RichText::new(&check.detail).size(12.0).color(TEXT_MUTED));
-                                });
+                            ui.horizontal_wrapped(|ui| {
+                                gate_chip(ui, "URL/SSRF", job.gates.url_ssrf);
+                                gate_chip(ui, "Tool SHA", job.gates.integrity);
+                                gate_chip(ui, "Sandbox", job.gates.quarantine);
+                                gate_chip(ui, "Magic", job.gates.magic_bytes);
+                                gate_chip(ui, "Sanitize", job.gates.sanitize);
+                                gate_chip(ui, "Defender", job.gates.defender);
+                                gate_chip(ui, "Released", job.gates.released);
+                            });
+
+                            if !job.audit.checks.is_empty() {
+                                ui.add_space(6.0);
+                                for check in &job.audit.checks {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let (sym, col) = if check.passed {
+                                            ("PASS", SAFE_TEXT)
+                                        } else {
+                                            ("BLOCK", DANGER_TEXT)
+                                        };
+                                        ui.label(
+                                            RichText::new(sym)
+                                                .monospace()
+                                                .strong()
+                                                .size(11.0)
+                                                .color(col),
+                                        );
+                                        ui.label(
+                                            RichText::new(check.gate)
+                                                .strong()
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(&check.detail)
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                }
                             }
+
                             if !job.released_files.is_empty() {
                                 ui.add_space(6.0);
                                 ui.separator();
                                 ui.add_space(4.0);
-                                for rf in &job.released_files {
+                                for rf in job.released_files.iter().take(15) {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(&rf.filename)
                                                 .strong()
-                                                .size(12.0)
+                                                .size(11.5)
                                                 .color(SAFE_TEXT),
                                         );
                                         ui.label(
                                             RichText::new(format!(
                                                 "SHA-256: {}",
-                                                truncate_str(&rf.sha256, 24)
+                                                truncate_str(&rf.sha256, 20)
                                             ))
                                             .monospace()
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(TEXT_DIM),
                                         );
                                     });
+                                }
+                                if job.released_files.len() > 15 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "+ {} more verified files",
+                                            job.released_files.len() - 15
+                                        ))
+                                        .size(11.5)
+                                        .color(TEXT_DIM),
+                                    );
                                 }
                             }
                         });
@@ -748,7 +840,7 @@ impl AegisApp {
         }
     }
 
-    fn render_security_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
         if let Some((ref msg, ok)) = self.status_banner {
             let (bg, brd, fg) = if ok {
                 (SAFE_BG, SAFE_BORDER, SAFE_TEXT)
@@ -761,20 +853,23 @@ impl AegisApp {
             ui.add_space(12.0);
         }
 
-        // Storage & Limits Card
+        // Storage & Playlist Limits
         card_frame(BG_SURFACE, BORDER_HAIRLINE).show(ui, |ui| {
-            ui.label(RichText::new("Output & Resource Limits").strong().size(15.0));
+            ui.label(RichText::new("Storage & Limits").strong().size(14.5));
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Output Folder:").color(TEXT_MUTED));
+                ui.label(RichText::new("Output Folder").color(TEXT_MUTED));
                 ui.label(
                     RichText::new(self.cfg.output_dir.display().to_string())
                         .monospace()
+                        .size(12.0)
                         .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Choose Folder...").clicked()
+                    if ui
+                        .add_sized(Vec2::new(112.0, 28.0), egui::Button::new("Browse..."))
+                        .clicked()
                         && let Some(folder) = rfd::FileDialog::new()
                             .set_directory(&self.cfg.output_dir)
                             .pick_folder()
@@ -787,7 +882,7 @@ impl AegisApp {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Max Single File Size (MB):").color(TEXT_MUTED));
+                ui.label(RichText::new("Max Single File Size (MB)").color(TEXT_MUTED));
                 if ui
                     .add(
                         egui::DragValue::new(&mut self.cfg.max_file_size_mb)
@@ -800,7 +895,7 @@ impl AegisApp {
                 }
                 ui.label(
                     RichText::new(format!(
-                        "({:.1} GB safety cap)",
+                        "{:.1} GB",
                         self.cfg.max_file_size_mb as f64 / 1024.0
                     ))
                     .size(12.0)
@@ -809,46 +904,52 @@ impl AegisApp {
             });
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Max Items per Gallery / Playlist:").color(TEXT_MUTED));
+                ui.label(RichText::new("Max Playlist / Gallery Items").color(TEXT_MUTED));
                 if ui
-                    .add(egui::DragValue::new(&mut self.cfg.max_gallery_items).range(1..=500))
+                    .add(egui::DragValue::new(&mut self.cfg.max_gallery_items).range(0..=5000))
                     .changed()
                 {
                     self.cfg.save();
                 }
+                let hint = if self.cfg.max_gallery_items == 0 {
+                    "Unlimited".to_string()
+                } else {
+                    format!("{} items", self.cfg.max_gallery_items)
+                };
+                ui.label(RichText::new(hint).size(12.0).color(TEXT_DIM));
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Zero-Trust Security Policy Switches
+        // Security Policy
         card_frame(BG_SURFACE, BORDER_HAIRLINE).show(ui, |ui| {
-            ui.label(RichText::new("Zero-Trust Security Gates (All Recommended ON)").strong().size(15.0));
+            ui.label(RichText::new("Security Policy").strong().size(14.5));
             ui.add_space(8.0);
 
             let mut changed = false;
             changed |= ui
                 .checkbox(
                     &mut self.cfg.enable_defender_scan,
-                    "Gate 7 · Live Windows Defender scan (MpCmdRun.exe) before releasing any file",
+                    "Windows Defender live scan before file release",
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.cfg.enable_ffmpeg_sanitize,
-                    "Gate 6A · FFmpeg clean container remux (strips metadata, attachments, data & script streams)",
+                    "FFmpeg clean remux (strips metadata, attachments & data streams)",
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.cfg.enable_image_reencode,
-                    "Gate 6B · Pure-Rust raw pixel image re-encode (destroys EXIF/ICC/polyglot payloads)",
+                    "Raw pixel image re-encode (destroys EXIF & polyglot payloads)",
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.cfg.verify_tool_hashes,
-                    "Gate 4 · Verify SHA-256 hashes of yt-dlp, gallery-dl, ffmpeg & ffprobe before every run",
+                    "Verify SHA-256 hashes of local binaries before execution",
                 )
                 .changed();
 
@@ -864,24 +965,25 @@ impl AegisApp {
                 ui.add_space(6.0);
                 card_frame(WARN_BG, WARN_BORDER).show(ui, |ui| {
                     ui.label(
-                        RichText::new(
-                            "Warning: One or more zero-trust security gates are disabled. Keep all gates enabled for maximum protection.",
-                        )
-                        .size(12.5)
-                        .color(WARN_TEXT),
+                        RichText::new("One or more security checks are disabled.")
+                            .size(12.0)
+                            .color(WARN_TEXT),
                     );
                 });
             }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Verified Binaries & Defender Engine Status
+        // Local Engine Integrity
         card_frame(BG_SURFACE, BORDER_HAIRLINE).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Verified Local Engine Fingerprints (tools.lock.json)").strong().size(15.0));
+                ui.label(RichText::new("Engine Integrity").strong().size(14.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Re-verify All SHA-256").clicked() {
+                    if ui
+                        .add_sized(Vec2::new(112.0, 28.0), egui::Button::new("Verify All"))
+                        .clicked()
+                    {
                         self.reverify_tools();
                     }
                 });
@@ -892,9 +994,9 @@ impl AegisApp {
                 Ok(suite) => {
                     for (name, hash) in &suite.lock.sha256 {
                         ui.horizontal(|ui| {
-                            pill_badge(ui, "LOCKED", SAFE_BG, SAFE_BORDER, SAFE_TEXT);
-                            ui.label(RichText::new(name).strong().monospace().size(12.5));
-                            ui.label(RichText::new(hash).monospace().size(11.5).color(TEXT_MUTED));
+                            pill_badge(ui, "OK", SAFE_BG, SAFE_BORDER, SAFE_TEXT);
+                            ui.label(RichText::new(name).strong().monospace().size(12.0));
+                            ui.label(RichText::new(hash).monospace().size(11.0).color(TEXT_MUTED));
                         });
                     }
                 }
@@ -908,14 +1010,11 @@ impl AegisApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if let Some(ref p) = self.defender_path {
-                    pill_badge(ui, "DEFENDER OK", SAFE_BG, SAFE_BORDER, SAFE_TEXT);
-                    ui.label(RichText::new(p).monospace().size(11.5).color(TEXT_MUTED));
+                    pill_badge(ui, "DEFENDER", SAFE_BG, SAFE_BORDER, SAFE_TEXT);
+                    ui.label(RichText::new(p).monospace().size(11.0).color(TEXT_MUTED));
                 } else {
-                    pill_badge(ui, "NOT FOUND", DANGER_BG, DANGER_BORDER, DANGER_TEXT);
-                    ui.label(
-                        RichText::new("MpCmdRun.exe not detected on this Windows system")
-                            .color(DANGER_TEXT),
-                    );
+                    pill_badge(ui, "MISSING", DANGER_BG, DANGER_BORDER, DANGER_TEXT);
+                    ui.label(RichText::new("MpCmdRun.exe not found").color(DANGER_TEXT));
                 }
             });
         });
@@ -943,7 +1042,7 @@ fn pill_badge(
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg));
+            ui.label(RichText::new(text).size(10.5).strong().color(fg));
         });
 }
 
@@ -952,10 +1051,12 @@ fn tab_button(ui: &mut egui::Ui, label: &str, active: bool, on_click: impl FnOnc
         egui::Button::new(RichText::new(label).strong().color(TEXT_PRIMARY))
             .fill(ACCENT_FILL)
             .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
+            .min_size(TAB_SIZE)
     } else {
         egui::Button::new(RichText::new(label).color(TEXT_MUTED))
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+            .min_size(TAB_SIZE)
     };
     if ui.add(btn).clicked() {
         on_click();
@@ -978,9 +1079,9 @@ fn status_badge(status: JobStatus) -> (&'static str, egui::Color32, egui::Color3
         JobStatus::Downloading => ("DOWNLOADING", ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY),
         JobStatus::Verifying => ("VERIFYING", ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY),
         JobStatus::Sanitizing => ("SANITIZING", ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY),
-        JobStatus::Scanning => ("DEFENDER SCAN", ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY),
-        JobStatus::Completed => ("VERIFIED SAFE", SAFE_BG, SAFE_BORDER, SAFE_TEXT),
-        JobStatus::Blocked => ("THREAT BLOCKED", DANGER_BG, DANGER_BORDER, DANGER_TEXT),
+        JobStatus::Scanning => ("SCANNING", ACCENT_FILL, ACCENT_BORDER, TEXT_PRIMARY),
+        JobStatus::Completed => ("SAFE", SAFE_BG, SAFE_BORDER, SAFE_TEXT),
+        JobStatus::Blocked => ("BLOCKED", DANGER_BG, DANGER_BORDER, DANGER_TEXT),
         JobStatus::Failed => ("FAILED", WARN_BG, WARN_BORDER, WARN_TEXT),
         JobStatus::Cancelled => ("CANCELLED", BG_ELEVATED, BORDER_HAIRLINE, TEXT_MUTED),
     }
@@ -992,22 +1093,6 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
-    }
-}
-
-fn truncate_path(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let tail: String = s
-            .chars()
-            .rev()
-            .take(max_chars.saturating_sub(1))
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        format!("…{tail}")
     }
 }
 

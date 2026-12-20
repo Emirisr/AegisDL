@@ -77,10 +77,31 @@ impl VideoQuality {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistScope {
+    FullPlaylist,
+    SingleItem,
+}
+
+impl PlaylistScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistScope::FullPlaylist => "Full Playlist",
+            PlaylistScope::SingleItem => "Single Item",
+        }
+    }
+
+    pub const ALL: [PlaylistScope; 2] = [
+        PlaylistScope::FullPlaylist,
+        PlaylistScope::SingleItem,
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub output_dir: PathBuf,
     pub max_file_size_mb: u64,
+    /// Maximum items for galleries/playlists (`0` = Unlimited, supports 238+ episode playlists).
     pub max_gallery_items: usize,
     pub enable_defender_scan: bool,
     pub enable_ffmpeg_sanitize: bool,
@@ -88,6 +109,12 @@ pub struct AppConfig {
     pub verify_tool_hashes: bool,
     pub default_mode: DownloadMode,
     pub default_quality: VideoQuality,
+    #[serde(default = "default_playlist_scope")]
+    pub default_playlist_scope: PlaylistScope,
+}
+
+fn default_playlist_scope() -> PlaylistScope {
+    PlaylistScope::FullPlaylist
 }
 
 impl Default for AppConfig {
@@ -97,14 +124,15 @@ impl Default for AppConfig {
             .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Downloads\AegisDL"));
         Self {
             output_dir,
-            max_file_size_mb: 8192, // Up to 8 GB (handles 2-hour 4K films safely while capping zip/stream bombs)
-            max_gallery_items: 100,
+            max_file_size_mb: 8192, // Up to 8 GB per single file
+            max_gallery_items: 0,   // 0 = Unlimited (handles 238+ episode series & large music playlists)
             enable_defender_scan: true,
             enable_ffmpeg_sanitize: true,
             enable_image_reencode: true,
             verify_tool_hashes: true,
             default_mode: DownloadMode::AutoBest,
             default_quality: VideoQuality::Best,
+            default_playlist_scope: PlaylistScope::FullPlaylist,
         }
     }
 }

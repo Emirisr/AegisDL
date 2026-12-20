@@ -33,22 +33,24 @@ where
         tools.verify_tool("gallery-dl.exe", &tools.gallery_dl)?;
     }
 
-    let range = format!("1-{}", max_items.max(1));
     let mut cmd = hardened_command(&tools.gallery_dl);
     cmd.args([
         "--ignore-config",
         "--no-part",
         "--no-mtime",
-        "--range",
-        &range,
         "--directory",
         "",
         "--dest",
     ])
-    .arg(quarantine_raw_dir)
-    .args(["--", url])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .arg(quarantine_raw_dir);
+
+    if max_items > 0 {
+        cmd.args(["--range", &format!("1-{max_items}")]);
+    }
+
+    cmd.args(["--", url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take();

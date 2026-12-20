@@ -1,4 +1,4 @@
-use egui::{Color32, CornerRadius, FontId, Stroke, TextStyle, Visuals};
+use egui::{Color32, ColorImage, CornerRadius, FontId, Stroke, TextStyle, Visuals};
 
 /// Matte Obsidian Dark Mode palette (zero neon glow, zero navy-blue slop)
 pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E); // #0B0C0E
@@ -26,6 +26,8 @@ pub const WARN_TEXT: Color32 = Color32::from_rgb(0xD8, 0xB8, 0x6E);
 pub const DANGER_BG: Color32 = Color32::from_rgb(0x2C, 0x16, 0x18);
 pub const DANGER_BORDER: Color32 = Color32::from_rgb(0x7F, 0x29, 0x29);
 pub const DANGER_TEXT: Color32 = Color32::from_rgb(0xE0, 0x7A, 0x82);
+
+const ICON_PNG_BYTES: &[u8] = include_bytes!("../../assets/icon.png");
 
 pub fn apply_matte_obsidian_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -74,65 +76,41 @@ pub fn apply_matte_obsidian_theme(ctx: &egui::Context) {
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.combo_height = 240.0;
+    style.spacing.interact_size = egui::vec2(40.0, 30.0);
     style.spacing.window_margin = egui::Margin::same(16);
 
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(20.0));
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(19.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.0));
 
     ctx.set_style(style);
 }
 
-/// Generates a clean, minimal matte dark 32x32 geometric shield icon for the Windows taskbar/titlebar.
-pub fn build_app_icon() -> egui::IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let fx = (x as f32 + 0.5) / size as f32;
-            let fy = (y as f32 + 0.5) / size as f32;
-
-            // Rounded matte charcoal tile background
-            let dx = (fx - 0.5).abs();
-            let dy = (fy - 0.5).abs();
-            let in_tile = dx <= 0.45 && dy <= 0.45 && (dx < 0.36 || dy < 0.36 || ((dx - 0.36).hypot(dy - 0.36) <= 0.09));
-            if !in_tile {
-                continue;
-            }
-
-            // Shield silhouette in center
-            let sx = (fx - 0.5).abs();
-            let in_shield = if (0.20..=0.52).contains(&fy) {
-                sx <= 0.25
-            } else if (0.52..=0.80).contains(&fy) {
-                let t = (fy - 0.52) / 0.28;
-                sx <= 0.25 * (1.0 - t * t * 0.95)
-            } else {
-                false
-            };
-
-            // Inner vertical hairline slit (minimal shield crest)
-            let is_slit = in_shield && (0.34..=0.64).contains(&fy) && sx <= 0.04;
-
-            let color = if is_slit {
-                [0xEC, 0xEE, 0xF2, 0xFF]
-            } else if in_shield {
-                [0x4E, 0x79, 0xA7, 0xFF]
-            } else if dx > 0.41 || dy > 0.41 {
-                [0x26, 0x28, 0x2E, 0xFF]
-            } else {
-                [0x14, 0x15, 0x18, 0xFF]
-            };
-            rgba[idx..idx + 4].copy_from_slice(&color);
-        }
-    }
+/// Loads the real designed squircle PNG icon for the Windows titlebar & taskbar.
+pub fn load_window_icon() -> egui::IconData {
+    let img = image::load_from_memory(ICON_PNG_BYTES)
+        .expect("embedded icon.png must decode")
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (width, height) = img.dimensions();
     egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
+        rgba: img.into_raw(),
+        width,
+        height,
     }
+}
+
+/// Loads the real designed icon as an egui TextureHandle for crisp rendering inside the header bar.
+pub fn load_header_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let img = image::load_from_memory(ICON_PNG_BYTES)
+        .expect("embedded icon.png must decode")
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    ctx.load_texture("aegisdl_logo", color_image, egui::TextureOptions::LINEAR)
 }

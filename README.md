@@ -35,7 +35,8 @@ Every single downloaded file passes through all 7 gates before atomic release:
 
 ## 3-Tier Universal Media Extraction
 
-- **Tier 1 (`yt-dlp`):** Supports 1,000+ video & audio platforms (YouTube, Reddit, X, Vimeo, Twitch clips, HLS/DASH `.m3u8`/`.mpd` streams, playlists, up to 4K/8K).
+- **Tier 1 (`yt-dlp`):** Supports 1,000+ video & audio platforms (YouTube, Reddit, X, Vimeo, Twitch clips, HLS/DASH `.m3u8`/`.mpd` streams, up to 4K/8K).
+- **Streaming Playlist Engine:** Handles full music playlists and 200+ episode series playlists (no 100-item cap) one item at a time into a numbered playlist subfolder, with automatic resume (skips already-downloaded tracks) and per-item fault tolerance so a single unavailable video never aborts the rest of the playlist.
 - **Tier 2 (`gallery-dl`):** Handles multi-photo posts, carousels, image boards, Reddit/X galleries, and GIF albums.
 - **Tier 3 (Zero-JS Web Sniffer + Hardened Direct HTTP):** Safely inspects static HTML (`<video>`, `<audio>`, `<source>`, OpenGraph/Twitter tags, `srcset`, JSON-LD, inline `.m3u8`/`.mp4` URLs) on any public website (municipal portals, news sites, blogs, embedded players) without executing JavaScript, ads, or popups.
 
