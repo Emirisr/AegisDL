@@ -367,7 +367,7 @@ pub async fn sanitize_media_file(
                             "-c",
                             "copy",
                             "-movflags",
-                            "+faststart+negative_cts_offsets",
+                            "+faststart",
                         ],
                         &out_path,
                     )
@@ -442,7 +442,7 @@ pub async fn sanitize_media_file(
                         "copy",
                     ];
                     if matches!(target_ext, "mp4" | "m4v" | "mov" | "m4a") {
-                        extra.extend_from_slice(&["-movflags", "+faststart+negative_cts_offsets"]);
+                        extra.extend_from_slice(&["-movflags", "+faststart"]);
                     }
                     run_ffmpeg(
                         &tools.ffmpeg,
