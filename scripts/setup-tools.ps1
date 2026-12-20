@@ -35,6 +35,23 @@ foreach ($e in $zip.Entries) {
 }
 $zip.Dispose()
 Remove-Item -Force -ErrorAction SilentlyContinue $ffZip
+
+Write-Host '[4/4] Downloading official aria2c.exe (16-stream acceleration)...'
+$a2Rel = (& curl.exe -fSL -H "User-Agent: AegisDL-Setup/1.0" "https://api.github.com/repos/aria2/aria2/releases/latest") -join "`n" | ConvertFrom-Json
+$a2Asset = $a2Rel.assets | Where-Object { $_.name -match 'win-64bit.*\.zip$' } | Select-Object -First 1
+if ($a2Asset) {
+    $a2Zip = Join-Path $env:TEMP 'aegisdl-aria2-win64.zip'
+    & curl.exe -fSL --retry 2 -o $a2Zip $a2Asset.browser_download_url
+    $z2 = [System.IO.Compression.ZipFile]::OpenRead($a2Zip)
+    foreach ($e in $z2.Entries) {
+        if ($e.Name -eq 'aria2c.exe') {
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, "$tools\aria2c.exe", $true)
+            Write-Host "  Extracted aria2c.exe SHA-256: $((Get-FileHash "$tools\aria2c.exe" -Algorithm SHA256).Hash.ToLower())"
+        }
+    }
+    $z2.Dispose()
+    Remove-Item -Force -ErrorAction SilentlyContinue $a2Zip
+}
 Remove-Item -Force -ErrorAction SilentlyContinue "$tools\tools.lock.json"
 
 Write-Host 'Done! Launch AegisDL to pin SHA-256 hashes into tools/tools.lock.json.'

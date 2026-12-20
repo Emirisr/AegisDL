@@ -639,11 +639,28 @@ impl AegisApp {
                     });
                 });
 
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
+                ui.add_space(10.0);
+                let matching_count = probed
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, item)| {
+                        query.is_empty()
+                            || item.title.to_ascii_lowercase().contains(&query)
+                            || format!("{:03}", idx + 1).contains(&query)
+                    })
+                    .count();
+                let list_h = ((matching_count.clamp(4, 12) as f32) * 28.0).clamp(130.0, 340.0);
+                let row_w = (ui.available_width() - 18.0).max(200.0);
+
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("probed_scroll")
-                    .max_height(260.0)
+                    .min_scrolled_height(list_h)
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
+                        ui.set_width(row_w);
                         for (idx, item) in probed.items.iter_mut().enumerate() {
                             let num_str = format!("{:03}", idx + 1);
                             if !query.is_empty()
@@ -653,6 +670,7 @@ impl AegisApp {
                                 continue;
                             }
                             ui.horizontal(|ui| {
+                                ui.set_height(24.0);
                                 ui.checkbox(&mut item.selected, "");
                                 ui.label(
                                     RichText::new(num_str)
@@ -661,14 +679,55 @@ impl AegisApp {
                                         .color(TEXT_MUTED),
                                 );
                                 quiet_tag(ui, item.kind.badge());
-                                ui.label(
-                                    RichText::new(truncate_str(&item.title, 76))
-                                        .color(TEXT_PRIMARY)
-                                        .size(12.5),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(truncate_str(&item.title, 82))
+                                            .color(TEXT_PRIMARY)
+                                            .size(12.5),
+                                    )
+                                    .truncate(),
                                 );
                             });
                         }
                     });
+
+                // Subtle bottom fade-out gradient when more items lie below (Apple / Linear cue)
+                let remaining_below = scroll_out.content_size.y
+                    - (scroll_out.state.offset.y + scroll_out.inner_rect.height());
+                if remaining_below > 4.0 {
+                    let strength = (remaining_below / 28.0).clamp(0.0, 1.0);
+                    let fade_h = 46.0_f32.min(scroll_out.inner_rect.height() * 0.45);
+                    let fade_rect = egui::Rect::from_min_max(
+                        egui::pos2(
+                            scroll_out.inner_rect.min.x,
+                            scroll_out.inner_rect.max.y - fade_h,
+                        ),
+                        egui::pos2(
+                            (scroll_out.inner_rect.max.x - 14.0).max(scroll_out.inner_rect.min.x),
+                            scroll_out.inner_rect.max.y,
+                        ),
+                    );
+                    let top_col = egui::Color32::from_rgba_unmultiplied(
+                        BG_SURFACE.r(),
+                        BG_SURFACE.g(),
+                        BG_SURFACE.b(),
+                        0,
+                    );
+                    let bot_col = egui::Color32::from_rgba_unmultiplied(
+                        BG_SURFACE.r(),
+                        BG_SURFACE.g(),
+                        BG_SURFACE.b(),
+                        (242.0 * strength).round() as u8,
+                    );
+                    let mut mesh = egui::epaint::Mesh::default();
+                    mesh.colored_vertex(fade_rect.left_top(), top_col);
+                    mesh.colored_vertex(fade_rect.right_top(), top_col);
+                    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+                    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter().add(egui::Shape::mesh(mesh));
+                }
             });
         }
         if let Some((items, title)) = launch_selected {

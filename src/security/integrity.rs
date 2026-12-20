@@ -22,6 +22,7 @@ pub struct ToolSuite {
     pub gallery_dl: PathBuf,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    pub aria2c: Option<PathBuf>,
     pub lock: ToolsLock,
 }
 
@@ -34,6 +35,12 @@ impl ToolSuite {
         let gallery_dl = tools_dir.join("gallery-dl.exe");
         let ffmpeg = tools_dir.join("ffmpeg.exe");
         let ffprobe = tools_dir.join("ffprobe.exe");
+        let aria2c_path = tools_dir.join("aria2c.exe");
+        let aria2c = if aria2c_path.is_file() {
+            Some(aria2c_path)
+        } else {
+            None
+        };
 
         for (name, path) in [
             ("yt-dlp.exe", &ytdlp),
@@ -51,13 +58,12 @@ impl ToolSuite {
         }
 
         let lock_path = tools_dir.join("tools.lock.json");
-        let lock = if lock_path.is_file() {
+        let mut lock = if lock_path.is_file() {
             let raw = fs::read_to_string(&lock_path)?;
             serde_json::from_str::<ToolsLock>(&raw).map_err(|e| {
                 SecurityError::IntegrityFailure(format!("Corrupt tools.lock.json: {e}"))
             })?
         } else {
-            // Pin initial verified binaries cleanly on first run
             let mut map = BTreeMap::new();
             for (name, path) in [
                 ("yt-dlp.exe", &ytdlp),
@@ -67,6 +73,9 @@ impl ToolSuite {
             ] {
                 map.insert(name.to_string(), compute_sha256(path)?);
             }
+            if let Some(ref a2) = aria2c {
+                map.insert("aria2c.exe".to_string(), compute_sha256(a2)?);
+            }
             let created = ToolsLock { sha256: map };
             if let Ok(json) = serde_json::to_string_pretty(&created) {
                 let _ = fs::write(&lock_path, json);
@@ -74,12 +83,24 @@ impl ToolSuite {
             created
         };
 
+        // If aria2c.exe was newly added to tools/, pin its SHA-256 cleanly into tools.lock.json
+        if let Some(ref a2) = aria2c
+            && !lock.sha256.contains_key("aria2c.exe")
+        {
+            lock.sha256
+                .insert("aria2c.exe".to_string(), compute_sha256(a2)?);
+            if let Ok(json) = serde_json::to_string_pretty(&lock) {
+                let _ = fs::write(&lock_path, json);
+            }
+        }
+
         let suite = Self {
             tools_dir,
             ytdlp,
             gallery_dl,
             ffmpeg,
             ffprobe,
+            aria2c,
             lock,
         };
         if enforce_hashes {
@@ -108,6 +129,9 @@ impl ToolSuite {
         self.verify_tool("gallery-dl.exe", &self.gallery_dl)?;
         self.verify_tool("ffmpeg.exe", &self.ffmpeg)?;
         self.verify_tool("ffprobe.exe", &self.ffprobe)?;
+        if let Some(ref a2) = self.aria2c {
+            self.verify_tool("aria2c.exe", a2)?;
+        }
         Ok(())
     }
 }

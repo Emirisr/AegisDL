@@ -55,6 +55,14 @@ fn progress_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\[download\]\s+(\d+(?:\.\d+)?)%").expect("valid pct regex"))
 }
 
+fn aria2_progress_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\[#[0-9a-fA-F]+\s+([^\s(]+)\((\d+)%\)\s+CN:(\d+)\s+DL:([^\s\]]+)(?:\s+ETA:([^\s\]]+))?\]")
+            .expect("valid aria2 regex")
+    })
+}
+
 /// Hardened Tier-1 metadata probe via `yt-dlp.exe` (`--no-config --no-exec --no-netrc --`).
 pub async fn probe_ytdlp(
     tools: &ToolSuite,
@@ -181,6 +189,9 @@ where
     if verify_hash {
         tools.verify_tool("yt-dlp.exe", &tools.ytdlp)?;
         tools.verify_tool("ffmpeg.exe", &tools.ffmpeg)?;
+        if let Some(ref a2) = tools.aria2c {
+            tools.verify_tool("aria2c.exe", a2)?;
+        }
     }
 
     let format_selector = build_format_selector(mode, quality);
@@ -194,6 +205,8 @@ where
         "--no-mtime",
         "--newline",
         "--progress",
+        "--concurrent-fragments",
+        "16",
         "--socket-timeout",
         "20",
         "--retries",
@@ -204,6 +217,14 @@ where
     .arg("--paths")
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
+
+    // 16-connection parallel downloader via SHA-256 verified aria2c.exe (eliminates single-stream throttling!)
+    if let Some(ref a2) = tools.aria2c {
+        cmd.arg("--downloader").arg(a2).args([
+            "--downloader-args",
+            "aria2c:--no-conf=true -x 16 -s 16 -k 1M --file-allocation=none --summary-interval=1 --console-log-level=warn",
+        ]);
+    }
 
     if let Some(js_rt) = locate_js_runtime(&tools.tools_dir) {
         cmd.args(["--js-runtimes", &js_rt]);
@@ -268,6 +289,19 @@ where
                 on_progress(YtdlpProgress {
                     percent: (pct / 100.0).clamp(0.0, 1.0),
                     status_line: line.trim().to_string(),
+                });
+            } else if let Some(caps) = aria2_progress_regex().captures(&line)
+                && let Ok(pct) = caps[2].parse::<f32>()
+            {
+                let size_str = &caps[1];
+                let dl_speed = &caps[4];
+                let eta = caps
+                    .get(5)
+                    .map(|m| format!(" · ETA {}", m.as_str()))
+                    .unwrap_or_default();
+                on_progress(YtdlpProgress {
+                    percent: (pct / 100.0).clamp(0.0, 1.0),
+                    status_line: format!("{pct:.0}% of {size_str} at {dl_speed}/s{eta}"),
                 });
             }
         }
