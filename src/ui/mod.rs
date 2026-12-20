@@ -750,7 +750,7 @@ impl AegisApp {
                             }
                             ui.horizontal(|ui| {
                                 ui.set_height(24.0);
-                                ui.checkbox(&mut item.selected, "");
+                                rounded_checkbox(ui, &mut item.selected);
                                 ui.label(
                                     RichText::new(num_str)
                                         .monospace()
@@ -760,7 +760,7 @@ impl AegisApp {
                                 quiet_tag(ui, item.kind.badge());
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(truncate_str(&item.title, 82))
+                                        RichText::new(&item.title)
                                             .color(TEXT_PRIMARY)
                                             .size(12.5),
                                     )
@@ -866,57 +866,92 @@ impl AegisApp {
             };
 
             full_width_card(ui, BG_SURFACE, border, 10, 12, |ui| {
-                ui.horizontal(|ui| {
-                    let (st_text, st_col) = status_label(job.status);
-                    ui.label(RichText::new(st_text).size(11.5).strong().color(st_col));
-                    ui.label(
-                        RichText::new(truncate_str(&job.url, 56))
-                            .color(TEXT_PRIMARY)
-                            .size(13.0),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(job.created_at.format("%H:%M").to_string())
-                                .monospace()
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-
-                        if matches!(
+                // Header row: exact uniform vertical centering (26px) + matching 13px font + fluid layout truncation
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), SMALL_BTN_SIZE.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let is_running = matches!(
                             job.status,
                             JobStatus::Queued
                                 | JobStatus::Downloading
                                 | JobStatus::Verifying
                                 | JobStatus::Sanitizing
                                 | JobStatus::Scanning
-                        ) {
-                            if ui
-                                .add_sized(SMALL_BTN_SIZE, egui::Button::new("Cancel"))
-                                .clicked()
-                            {
-                                cancel_job_id = Some(job.id);
-                            }
+                        );
+                        let target_folder = job.output_folder.clone().or_else(|| {
+                            job.released_files
+                                .first()
+                                .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
+                        });
+
+                        // Compute exact width needed by right-side controls + 16px breathing margin
+                        let time_w = 42.0_f32;
+                        let right_controls_w = if is_running {
+                            SMALL_BTN_SIZE.x + time_w + 24.0
+                        } else if target_folder.is_some() {
+                            SMALL_BTN_SIZE.x * 2.0 + time_w + 32.0
                         } else {
-                            let lbl = if job.expanded { "Hide" } else { "Details" };
-                            if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new(lbl)).clicked() {
-                                job.expanded = !job.expanded;
-                            }
-                            let target_folder = job.output_folder.clone().or_else(|| {
-                                job.released_files
-                                    .first()
-                                    .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
-                            });
-                            if let Some(folder) = target_folder
-                                && ui
-                                    .add_sized(SMALL_BTN_SIZE, egui::Button::new("Folder"))
+                            SMALL_BTN_SIZE.x + time_w + 24.0
+                        };
+
+                        let left_w = (ui.available_width() - right_controls_w).max(140.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_w, SMALL_BTN_SIZE.y),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (st_text, st_col) = status_label(job.status);
+                                ui.label(
+                                    RichText::new(st_text)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(st_col),
+                                );
+                                ui.add_space(4.0);
+                                // Cooler, equal-size 13px URL that naturally fills all available width before eliding!
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&job.url)
+                                            .size(13.0)
+                                            .color(egui::Color32::from_rgb(0x88, 0x8B, 0x96)),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(job.created_at.format("%H:%M").to_string())
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+
+                            if is_running {
+                                if ui
+                                    .add_sized(SMALL_BTN_SIZE, egui::Button::new("Cancel"))
                                     .clicked()
-                            {
-                                let _ = open::that(folder);
+                                {
+                                    cancel_job_id = Some(job.id);
+                                }
+                            } else {
+                                let lbl = if job.expanded { "Hide" } else { "Details" };
+                                if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new(lbl)).clicked() {
+                                    job.expanded = !job.expanded;
+                                }
+                                if let Some(folder) = target_folder
+                                    && ui
+                                        .add_sized(SMALL_BTN_SIZE, egui::Button::new("Folder"))
+                                        .clicked()
+                                {
+                                    let _ = open::that(folder);
+                                }
                             }
-                        }
-                    });
-                });
+                        });
+                    },
+                );
 
                 ui.add_space(4.0);
                 let is_active = !matches!(
@@ -1195,30 +1230,26 @@ impl AegisApp {
             ui.add_space(8.0);
 
             let mut changed = false;
-            changed |= ui
-                .checkbox(
-                    &mut self.cfg.enable_defender_scan,
-                    "Scan files with Windows Defender before saving",
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.cfg.enable_ffmpeg_sanitize,
-                    "Remux video & audio to strip metadata and attachments",
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.cfg.enable_image_reencode,
-                    "Re-encode static images from raw pixels",
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.cfg.verify_tool_hashes,
-                    "Verify SHA-256 hashes of local binaries",
-                )
-                .changed();
+            changed |= rounded_checkbox_row(
+                ui,
+                &mut self.cfg.enable_defender_scan,
+                "Scan files with Windows Defender before saving",
+            );
+            changed |= rounded_checkbox_row(
+                ui,
+                &mut self.cfg.enable_ffmpeg_sanitize,
+                "Remux video & audio to strip metadata and attachments",
+            );
+            changed |= rounded_checkbox_row(
+                ui,
+                &mut self.cfg.enable_image_reencode,
+                "Re-encode static images from raw pixels",
+            );
+            changed |= rounded_checkbox_row(
+                ui,
+                &mut self.cfg.verify_tool_hashes,
+                "Verify SHA-256 hashes of local binaries",
+            );
 
             if changed {
                 self.cfg.save();
@@ -1341,31 +1372,59 @@ fn render_active_slot_rows(
             .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(inner_w);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{:03}", slot.slot_num))
-                            .monospace()
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(truncate_str(&slot.title, 44))
-                            .size(11.5)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if slot.indeterminate {
-                            draw_bouncing_dots(ctx, ui);
-                            ui.add_space(4.0);
-                        }
-                        ui.label(
-                            RichText::new(truncate_str(&slot.detail, 34))
-                                .monospace()
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        // Reserve exact width for full speed/ETA text on the right (no mid-string cutting!)
+                        let detail_galley = ui.painter().layout_no_wrap(
+                            slot.detail.clone(),
+                            egui::FontId::monospace(11.5),
+                            TEXT_SECONDARY,
                         );
-                    });
-                });
+                        let dots_w = if slot.indeterminate { 34.0 } else { 0.0 };
+                        let right_w = (detail_galley.size().x + dots_w + 18.0).min(inner_w * 0.52);
+                        let left_w = (inner_w - right_w).max(120.0);
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_w, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!("#{:03}", slot.slot_num))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                // Fluid truncation: fills all space up to clean margin before speed readout!
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&slot.title)
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if slot.indeterminate {
+                                draw_bouncing_dots(ctx, ui);
+                                ui.add_space(4.0);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&slot.detail)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    },
+                );
                 ui.add_space(5.0);
                 ui.add(
                     egui::ProgressBar::new(slot.progress.clamp(0.0, 1.0))
@@ -1375,6 +1434,74 @@ fn render_active_slot_rows(
             });
         ui.add_space(5.0);
     }
+}
+
+/// Crisp rounded-square checkbox matching chamfered rectangle geometry (never circular!)
+fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
+    let size = Vec2::splat(16.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut changed = false;
+    if resp.clicked() {
+        *checked = !*checked;
+        changed = true;
+    }
+
+    let (fill, border) = if *checked {
+        (
+            if resp.hovered() {
+                egui::Color32::from_rgb(0x32, 0x32, 0x3C)
+            } else {
+                egui::Color32::from_rgb(0x26, 0x26, 0x2E)
+            },
+            egui::Color32::from_rgb(0x52, 0x52, 0x5E),
+        )
+    } else {
+        (
+            if resp.hovered() { BG_HOVER } else { BG_ELEVATED },
+            if resp.hovered() { BORDER_STRONG } else { BORDER_SUBTLE },
+        )
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    if *checked {
+        let p1 = egui::pos2(rect.min.x + 3.8, rect.center().y + 0.4);
+        let p2 = egui::pos2(rect.min.x + 6.8, rect.max.y - 4.2);
+        let p3 = egui::pos2(rect.max.x - 3.6, rect.min.y + 4.4);
+        let check_stroke = Stroke::new(1.6_f32, TEXT_PRIMARY);
+        ui.painter().line_segment([p1, p2], check_stroke);
+        ui.painter().line_segment([p2, p3], check_stroke);
+    }
+
+    changed
+}
+
+fn rounded_checkbox_row(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_height(22.0);
+        if rounded_checkbox(ui, checked) {
+            changed = true;
+        }
+        let lbl_resp = ui
+            .add(
+                egui::Label::new(RichText::new(label).size(13.0).color(TEXT_PRIMARY))
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if lbl_resp.clicked() {
+            *checked = !*checked;
+            changed = true;
+        }
+    });
+    changed
 }
 
 fn draw_bouncing_dots(ctx: &egui::Context, ui: &mut egui::Ui) {
