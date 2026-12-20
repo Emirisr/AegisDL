@@ -12,16 +12,16 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF5); // #F4F4F
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xAA); // #A1A1AA
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5A, 0x5A, 0x64); // #5A5A64
 
-/// Calm obsidian-graphite primary CTA (relaxed idle — never tense/permanently hovered; smooth hover elevation)
-pub const CTA_BG: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x22);
-pub const CTA_BG_HOVER: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x33);
-pub const CTA_BG_PRESSED: Color32 = Color32::from_rgb(0x16, 0x16, 0x1B);
-pub const CTA_BORDER: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x34);
-pub const CTA_BORDER_HOVER: Color32 = Color32::from_rgb(0x42, 0x42, 0x4F);
-pub const CTA_TEXT: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xF0);
-pub const CTA_DISABLED_BG: Color32 = Color32::from_rgb(0x13, 0x13, 0x17);
-pub const CTA_DISABLED_BORDER: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x22);
-pub const CTA_DISABLED_TEXT: Color32 = Color32::from_rgb(0x4C, 0x4C, 0x56);
+/// Unified calm button palette (identical resting surface to sibling buttons — never tense/lit-up)
+pub const CTA_BG: Color32 = BG_ELEVATED; // #18181C
+pub const CTA_BG_HOVER: Color32 = BG_HOVER; // #222227
+pub const CTA_BG_PRESSED: Color32 = Color32::from_rgb(0x14, 0x14, 0x18);
+pub const CTA_BORDER: Color32 = BORDER_SUBTLE; // #1E1E23
+pub const CTA_BORDER_HOVER: Color32 = BORDER_STRONG; // #2D2D34
+pub const CTA_TEXT: Color32 = TEXT_PRIMARY; // #F4F4F5
+pub const CTA_DISABLED_BG: Color32 = Color32::from_rgb(0x13, 0x13, 0x16);
+pub const CTA_DISABLED_BORDER: Color32 = Color32::from_rgb(0x1B, 0x1B, 0x20);
+pub const CTA_DISABLED_TEXT: Color32 = TEXT_MUTED; // #5A5A64
 
 pub const PROGRESS_FILL: Color32 = Color32::from_rgb(0xE4, 0xE4, 0xE7);
 

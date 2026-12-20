@@ -32,11 +32,12 @@ enum ActiveTab {
 }
 
 const MAX_COLUMN_WIDTH: f32 = 760.0;
-const PLAYLIST_COLUMN_WIDTH: f32 = 868.0;
+const PLAYLIST_COLUMN_WIDTH: f32 = 880.0;
 const NAV_TAB_SIZE: Vec2 = Vec2::new(96.0, 28.0);
-const ACTION_BTN_SIZE: Vec2 = Vec2::new(104.0, 38.0);
+const ACTION_BTN_SIZE: Vec2 = Vec2::new(112.0, 38.0);
+const PICKER_BTN_SIZE: Vec2 = Vec2::new(112.0, 28.0);
 const CONTROL_COMBO_WIDTH: f32 = 168.0;
-const SMALL_BTN_SIZE: Vec2 = Vec2::new(72.0, 26.0);
+const SMALL_BTN_SIZE: Vec2 = Vec2::new(76.0, 26.0);
 const TOAST_DURATION_SECS: f32 = 3.5;
 
 pub struct AegisApp {
@@ -488,8 +489,8 @@ impl AegisApp {
         full_width_card(ui, BG_SURFACE, BORDER_SUBTLE, 12, 14, |ui| {
             let mut enter_pressed = false;
             ui.horizontal(|ui| {
-                // 2 equal 104x38 buttons + 2x8px gaps = 224px
-                let input_w = (ui.available_width() - 224.0).max(200.0);
+                // 2 equal 112x38 buttons + 2x8px gaps = 240px
+                let input_w = (ui.available_width() - 240.0).max(200.0);
                 let resp = ui.add_sized(
                     Vec2::new(input_w, ACTION_BTN_SIZE.y),
                     egui::TextEdit::singleline(&mut self.url_input)
@@ -658,7 +659,7 @@ impl AegisApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_sized(SMALL_BTN_SIZE, egui::Button::new("Close"))
+                            .add_sized(PICKER_BTN_SIZE, egui::Button::new("Close"))
                             .clicked()
                         {
                             clear_probed = true;
@@ -679,7 +680,11 @@ impl AegisApp {
                 let selected_count = probed.items.iter().filter(|i| i.selected).count();
                 let query = self.picker_search.trim().to_ascii_lowercase();
                 ui.horizontal(|ui| {
-                    if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new("All")).clicked() {
+                    // Strictly identical 112x28 buttons across the entire picker row (All | None | Download (N))
+                    if ui
+                        .add_sized(PICKER_BTN_SIZE, egui::Button::new("All"))
+                        .clicked()
+                    {
                         for (idx, item) in probed.items.iter_mut().enumerate() {
                             if query.is_empty()
                                 || item.title.to_ascii_lowercase().contains(&query)
@@ -689,7 +694,10 @@ impl AegisApp {
                             }
                         }
                     }
-                    if ui.add_sized(SMALL_BTN_SIZE, egui::Button::new("None")).clicked() {
+                    if ui
+                        .add_sized(PICKER_BTN_SIZE, egui::Button::new("None"))
+                        .clicked()
+                    {
                         for item in &mut probed.items {
                             item.selected = false;
                         }
@@ -702,7 +710,7 @@ impl AegisApp {
                             ui,
                             "picker_download_cta",
                             &dl_lbl,
-                            Vec2::new(128.0, 26.0),
+                            PICKER_BTN_SIZE,
                             selected_count > 0,
                         ) {
                             launch_selected = Some((probed.items.clone(), probed.title.clone()));
