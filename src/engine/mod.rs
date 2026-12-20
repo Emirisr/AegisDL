@@ -1234,7 +1234,7 @@ where
     Ok(())
 }
 
-fn url_looks_like_playlist(url_str: &str) -> bool {
+pub fn url_looks_like_playlist(url_str: &str) -> bool {
     let lower = url_str.to_ascii_lowercase();
     lower.contains("list=")
         || lower.contains("/playlist")
