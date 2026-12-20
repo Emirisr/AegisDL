@@ -46,6 +46,7 @@ pub struct AegisApp {
     defender_path: Option<String>,
     logo_tex: TextureHandle,
     tab: ActiveTab,
+    tab_changed_at: Instant,
 
     url_input: String,
     mode: DownloadMode,
@@ -71,6 +72,11 @@ impl AegisApp {
         theme::apply_neutral_carbon_theme(&cc.egui_ctx);
         let logo_tex = theme::load_header_icon_texture(&cc.egui_ctx);
         let cfg = AppConfig::load();
+        // Clean up any orphaned quarantine temp files from previous force-closed runs (non-blocking)
+        let q_clean_dir = cfg.output_dir.clone();
+        rt.spawn_blocking(move || {
+            crate::security::quarantine::cleanup_stale_quarantine(&q_clean_dir);
+        });
         let tools = ToolSuite::discover_and_verify(cfg.verify_tool_hashes)
             .map_err(|e| e.to_string());
         let defender_path = locate_mpcmdrun().map(|p| p.display().to_string());
@@ -87,6 +93,7 @@ impl AegisApp {
             defender_path,
             logo_tex,
             tab: ActiveTab::Downloads,
+            tab_changed_at: Instant::now() - std::time::Duration::from_secs(1),
             url_input: String::new(),
             mode,
             quality,
@@ -374,7 +381,11 @@ impl eframe::App for AegisApp {
 
                     // Smooth sliding segmented pill navigation (Apple / Linear / Vercel micro-interaction)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let prev_tab = self.tab;
                         sliding_segmented_tabs(ctx, ui, &mut self.tab);
+                        if self.tab != prev_tab {
+                            self.tab_changed_at = Instant::now();
+                        }
                     });
                 });
             });
@@ -415,7 +426,15 @@ impl eframe::App for AegisApp {
                         } else {
                             28.0
                         };
-                        ui.add_space(top_space);
+                        // Subtle smooth slide-in & fade transition on tab switch (~160ms)
+                        let switch_elapsed = self.tab_changed_at.elapsed().as_secs_f32();
+                        let switch_t = (switch_elapsed / 0.16).clamp(0.0, 1.0);
+                        let eased_t = 1.0 - (1.0 - switch_t).powi(3);
+                        if switch_t < 1.0 {
+                            ctx.request_repaint();
+                        }
+                        let slide_y = (1.0 - eased_t) * 6.0;
+                        ui.add_space(top_space + slide_y);
 
                         ui.horizontal(|ui| {
                             if side_pad > 0.0 {
@@ -424,9 +443,14 @@ impl eframe::App for AegisApp {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(col_w, 0.0),
                                 egui::Layout::top_down(egui::Align::Min),
-                                |ui| match self.tab {
-                                    ActiveTab::Downloads => self.render_downloads_view(ctx, ui),
-                                    ActiveTab::Settings => self.render_settings_view(ui),
+                                |ui| {
+                                    if switch_t < 1.0 {
+                                        ui.multiply_opacity(0.35 + 0.65 * eased_t);
+                                    }
+                                    match self.tab {
+                                        ActiveTab::Downloads => self.render_downloads_view(ctx, ui),
+                                        ActiveTab::Settings => self.render_settings_view(ui),
+                                    }
                                 },
                             );
                         });
@@ -741,9 +765,9 @@ impl AegisApp {
                 // Subtle bottom fade-out gradient when more items lie below (Apple / Linear cue)
                 let remaining_below = scroll_out.content_size.y
                     - (scroll_out.state.offset.y + scroll_out.inner_rect.height());
-                if remaining_below > 4.0 {
-                    let strength = (remaining_below / 28.0).clamp(0.0, 1.0);
-                    let fade_h = 46.0_f32.min(scroll_out.inner_rect.height() * 0.45);
+                if remaining_below > 2.0 {
+                    let strength = (remaining_below / 24.0).clamp(0.0, 1.0);
+                    let fade_h = 56.0_f32.min(scroll_out.inner_rect.height() * 0.45);
                     let fade_rect = egui::Rect::from_min_max(
                         egui::pos2(
                             scroll_out.inner_rect.min.x,
@@ -764,7 +788,7 @@ impl AegisApp {
                         BG_SURFACE.r(),
                         BG_SURFACE.g(),
                         BG_SURFACE.b(),
-                        (242.0 * strength).round() as u8,
+                        (250.0 * strength).round() as u8,
                     );
                     let mut mesh = egui::epaint::Mesh::default();
                     mesh.colored_vertex(fade_rect.left_top(), top_col);
@@ -928,75 +952,37 @@ impl AegisApp {
                     );
                 }
 
-                // Dynamic animated multi-bar parallel slots (smoothly expands down & collapses up!)
+                // Dynamic animated multi-bar parallel slots (exact non-clipping height + smooth expand/collapse!)
+                let slot_stride = 58.0_f32;
                 let target_slots_h = if job.active_slots.is_empty() {
                     0.0_f32
                 } else {
-                    8.0 + (job.active_slots.len() as f32) * 44.0
+                    8.0 + (job.active_slots.len() as f32) * slot_stride
                 };
                 let anim_slots_h = ctx.animate_value_with_time(
                     egui::Id::new(("job_slots_expand", job.id)),
                     target_slots_h,
                     0.22,
                 );
-                if anim_slots_h > 0.5 {
+                let is_animating_slots = (anim_slots_h - target_slots_h).abs() > 1.0;
+
+                if !job.active_slots.is_empty() || anim_slots_h > 0.5 {
                     let avail_w = ui.available_width();
-                    let (clip_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(avail_w, anim_slots_h),
-                        egui::Sense::hover(),
-                    );
-                    let mut child_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(clip_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    child_ui.set_clip_rect(clip_rect);
-                    child_ui.add_space(8.0);
-                    for slot in &job.active_slots {
-                        let inner_w = (avail_w - 20.0).max(120.0);
-                        Frame::NONE
-                            .fill(egui::Color32::from_rgb(0x16, 0x16, 0x1B))
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(&mut child_ui, |ui| {
-                                ui.set_width(inner_w);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("#{:03}", slot.slot_num))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(truncate_str(&slot.title, 44))
-                                            .size(11.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if slot.indeterminate {
-                                                draw_bouncing_dots(ctx, ui);
-                                                ui.add_space(4.0);
-                                            }
-                                            ui.label(
-                                                RichText::new(truncate_str(&slot.detail, 34))
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(TEXT_SECONDARY),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::ProgressBar::new(slot.progress.clamp(0.0, 1.0))
-                                        .desired_height(2.5)
-                                        .fill(PROGRESS_FILL),
-                                );
-                            });
-                        child_ui.add_space(4.0);
+                    if is_animating_slots {
+                        let (clip_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(avail_w, anim_slots_h),
+                            egui::Sense::hover(),
+                        );
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(clip_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        child_ui.set_clip_rect(clip_rect);
+                        render_active_slot_rows(ctx, &mut child_ui, avail_w, &job.active_slots);
+                    } else if !job.active_slots.is_empty() {
+                        // Settled state: natural full layout guarantees ZERO bottom clipping!
+                        render_active_slot_rows(ctx, ui, avail_w, &job.active_slots);
                     }
                 }
 
@@ -1329,6 +1315,58 @@ fn is_direct_download_candidate(url: &str) -> bool {
     ]
     .iter()
     .any(|host| lower.contains(host))
+}
+
+fn render_active_slot_rows(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    avail_w: f32,
+    slots: &[ActiveSlotView],
+) {
+    ui.add_space(8.0);
+    let inner_w = (avail_w - 22.0).max(120.0);
+    for slot in slots {
+        Frame::NONE
+            .fill(egui::Color32::from_rgb(0x16, 0x16, 0x1B))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("#{:03}", slot.slot_num))
+                            .monospace()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(truncate_str(&slot.title, 44))
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if slot.indeterminate {
+                            draw_bouncing_dots(ctx, ui);
+                            ui.add_space(4.0);
+                        }
+                        ui.label(
+                            RichText::new(truncate_str(&slot.detail, 34))
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                });
+                ui.add_space(5.0);
+                ui.add(
+                    egui::ProgressBar::new(slot.progress.clamp(0.0, 1.0))
+                        .desired_height(2.5)
+                        .fill(PROGRESS_FILL),
+                );
+            });
+        ui.add_space(5.0);
+    }
 }
 
 fn draw_bouncing_dots(ctx: &egui::Context, ui: &mut egui::Ui) {

@@ -222,9 +222,10 @@ where
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
 
-    // Prefer universally playable H.264/AAC (or VP9 for 4K) so Windows Media Player ALWAYS shows video!
+    // Prefer direct DASH HTTPS streams (avoids HLS m3u8 MPEG-TS timestamp stutter AND unlocks full aria2c speed!)
+    // + universally playable H.264/AAC (<=1080p) and VP9/AAC (4K/8K) so Windows Media Player ALWAYS plays smoothly!
     if matches!(mode, DownloadMode::AutoBest | DownloadMode::VideoMp4) {
-        cmd.args(["-S", "res,vcodec:h264,acodec:m4a"]);
+        cmd.args(["-S", "proto:https,res,fps,vcodec:h264,acodec:m4a"]);
     }
 
     // Anti-stall parallel downloader via SHA-256 verified aria2c.exe (NO HTTP pipelining, 10s dead-socket recovery!)
@@ -350,18 +351,20 @@ where
 
 fn build_format_selector(mode: DownloadMode, quality: VideoQuality) -> String {
     match mode {
-        DownloadMode::AudioMp3 | DownloadMode::AudioFlac => "ba[acodec^=mp4a]/ba/b".to_string(),
+        DownloadMode::AudioMp3 | DownloadMode::AudioFlac => {
+            "ba[protocol=https][acodec^=mp4a]/ba[protocol=https]/ba/b".to_string()
+        }
         DownloadMode::VideoMp4 => match quality.max_height() {
             Some(h) => format!(
-                "bv*[vcodec^=avc1][height<={h}]+ba[acodec^=mp4a]/bv*[vcodec!^=av01][height<={h}]+ba[acodec^=mp4a]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+                "bv*[protocol=https][vcodec^=avc1][height<={h}]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
             ),
-            None => "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*[vcodec!^=av01]+ba[acodec^=mp4a]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
+            None => "bv*[protocol=https][vcodec^=avc1]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
         },
         _ => match quality.max_height() {
             Some(h) => format!(
-                "bv*[vcodec!^=av01][height<={h}]+ba[acodec^=mp4a]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+                "bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
             ),
-            None => "bv*[vcodec!^=av01]+ba[acodec^=mp4a]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
+            None => "bv*[protocol=https][vcodec!^=av01]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
         },
     }
 }

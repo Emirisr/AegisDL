@@ -116,6 +116,14 @@ impl Drop for QuarantineJob {
     }
 }
 
+/// Sweeps any orphaned `.aegisdl_quarantine` directory left behind if the app was force-closed mid-job.
+pub fn cleanup_stale_quarantine(base_output_dir: &Path) {
+    let q_dir = base_output_dir.join(".aegisdl_quarantine");
+    if q_dir.is_dir() && assert_not_symlink_or_reparse(&q_dir).is_ok() {
+        let _ = fs::remove_dir_all(&q_dir);
+    }
+}
+
 pub fn assert_not_symlink_or_reparse(path: &Path) -> Result<(), SecurityError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
