@@ -3,8 +3,7 @@ pub mod theme;
 use crate::config::{AppConfig, DownloadMode, PlaylistScope, VideoQuality};
 use crate::engine::{
     analyze_url, execute_download_job, url_has_specific_video_id, url_looks_like_playlist,
-    DownloadJobView, EngineEvent, GateState, GateStrip, JobRequest, JobStatus, ProbedKind,
-    ProbedMedia,
+    DownloadJobView, EngineEvent, GateState, GateStrip, JobRequest, JobStatus, ProbedMedia,
 };
 use crate::security::defender::locate_mpcmdrun;
 use crate::security::integrity::ToolSuite;

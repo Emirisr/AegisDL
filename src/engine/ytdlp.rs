@@ -71,14 +71,15 @@ pub async fn probe_ytdlp(
         "--flat-playlist",
         "--no-warnings",
         "--skip-download",
-        "--no-config",
+        "--ignore-config",
         "--no-exec",
-        "--no-netrc",
         "--socket-timeout",
         "15",
-        "--",
-        url,
     ]);
+    if let Some(js_rt) = locate_js_runtime(&tools.tools_dir) {
+        cmd.args(["--js-runtimes", &js_rt]);
+    }
+    cmd.args(["--", url]);
 
     let out = match timeout(Duration::from_secs(45), cmd.output()).await {
         Ok(res) => res?,
@@ -186,9 +187,8 @@ where
 
     let mut cmd = hardened_command(&tools.ytdlp);
     cmd.args([
-        "--no-config",
+        "--ignore-config",
         "--no-exec",
-        "--no-netrc",
         "--restrict-filenames",
         "--no-part",
         "--no-mtime",
@@ -205,6 +205,10 @@ where
     .arg(quarantine_raw_dir)
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
 
+    if let Some(js_rt) = locate_js_runtime(&tools.tools_dir) {
+        cmd.args(["--js-runtimes", &js_rt]);
+    }
+
     if max_file_size_mb > 0 {
         cmd.args(["--max-filesize", &format!("{max_file_size_mb}M")]);
     }
@@ -212,7 +216,7 @@ where
     if single_item_only {
         cmd.arg("--no-playlist");
     } else if max_playlist_items > 0 {
-        cmd.args(["--playlist-end", &max_playlist_items.to_string()]);
+        cmd.args(["--playlist-items", &format!("1:{max_playlist_items}")]);
     }
 
     match mode {
@@ -313,6 +317,52 @@ fn build_format_selector(mode: DownloadMode, quality: VideoQuality) -> String {
             None => "bv*+ba/b".to_string(),
         },
     }
+}
+
+fn locate_js_runtime(tools_dir: &Path) -> Option<String> {
+    let bundled_deno = tools_dir.join("deno.exe");
+    if bundled_deno.is_file() {
+        return Some(format!("deno:{}", bundled_deno.display()));
+    }
+    let bundled_node = tools_dir.join("node.exe");
+    if bundled_node.is_file() {
+        return Some(format!("node:{}", bundled_node.display()));
+    }
+    for (name, candidates) in [
+        (
+            "deno",
+            vec![
+                std::env::var_os("USERPROFILE")
+                    .map(|u| std::path::PathBuf::from(u).join(r".deno\bin\deno.exe")),
+            ],
+        ),
+        (
+            "node",
+            vec![
+                Some(std::path::PathBuf::from(r"C:\Program Files\nodejs\node.exe")),
+                Some(std::path::PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe")),
+            ],
+        ),
+    ] {
+        for cand in candidates.into_iter().flatten() {
+            if cand.is_file() {
+                return Some(format!("{name}:{}", cand.display()));
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let deno = dir.join("deno.exe");
+            if deno.is_file() {
+                return Some(format!("deno:{}", deno.display()));
+            }
+            let node = dir.join("node.exe");
+            if node.is_file() {
+                return Some(format!("node:{}", node.display()));
+            }
+        }
+    }
+    None
 }
 
 fn detect_drm_or_bot_gate(stderr: &str) -> Option<String> {

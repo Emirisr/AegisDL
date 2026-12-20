@@ -35,7 +35,7 @@ where
 
     let mut cmd = hardened_command(&tools.gallery_dl);
     cmd.args([
-        "--ignore-config",
+        "--config-ignore",
         "--no-part",
         "--no-mtime",
         "--directory",

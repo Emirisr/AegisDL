@@ -1090,6 +1090,7 @@ where
         }
     }
 
+    let mut primary_err: Option<String> = None;
     match download_ytdlp(
         tools,
         validated_url,
@@ -1107,7 +1108,10 @@ where
     {
         YtdlpOutcome::Success => return Ok(()),
         YtdlpOutcome::BlockedChallengeOrDrm(msg) => return Err(SecurityError::BlockedUrl(msg)),
-        YtdlpOutcome::UnsupportedSite(_) | YtdlpOutcome::Failed(_) => {}
+        YtdlpOutcome::Failed(msg) => {
+            primary_err = Some(msg);
+        }
+        YtdlpOutcome::UnsupportedSite(_) => {}
     }
 
     if let GalleryOutcome::Success(_) = download_gallery(
@@ -1124,7 +1128,7 @@ where
         return Ok(());
     }
 
-    fallback_web_sniffer_download(
+    match fallback_web_sniffer_download(
         validated_url,
         req,
         cfg,
@@ -1135,6 +1139,16 @@ where
         on_progress,
     )
     .await
+    {
+        Ok(()) => Ok(()),
+        Err(fallback_err) => {
+            if let Some(yt_msg) = primary_err {
+                Err(SecurityError::BlockedUrl(yt_msg))
+            } else {
+                Err(fallback_err)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1445,5 +1459,42 @@ mod tests {
         assert!(url_looks_like_playlist("https://music.youtube.com/playlist?list=OLAK5uy_abc"));
         assert!(url_looks_like_playlist("https://www.youtube.com/watch?v=abc&list=PLxyz"));
         assert!(!url_looks_like_playlist("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_youtube_seven_gate_download_verification() {
+        let suite = ToolSuite::discover_and_verify(true).expect("tools verified");
+        let tmp_out = std::env::temp_dir().join(format!("aegisdl_yt_e2e_{}", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::default();
+        cfg.output_dir = tmp_out.clone();
+        cfg.max_file_size_mb = 0;
+
+        let (tx, mut rx) = unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = JobRequest {
+            id: 777,
+            url: "https://youtu.be/HmVfr_Yji-A?si=9Z4AoYq2rSSSw60a".into(),
+            mode: DownloadMode::AutoBest,
+            quality: VideoQuality::Sd480,
+            playlist_scope: PlaylistScope::ThisVideo,
+            selected_items: None,
+            playlist_title: None,
+        };
+
+        execute_download_job(req, cfg, Some(suite), cancel, tx, || {}).await;
+
+        let mut finished = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::JobFinished { status, detail, released_files, .. } = ev {
+                finished = Some((status, detail, released_files));
+            }
+        }
+        let (status, detail, released) = finished.expect("JobFinished must arrive");
+        println!("LIVE YOUTUBE RESULT: status={status:?} detail={detail}");
+        assert_eq!(status, JobStatus::Completed, "YouTube download failed: {detail}");
+        assert_eq!(released.len(), 1);
+        assert!(released[0].size_bytes > 10_000_000);
+        let _ = std::fs::remove_dir_all(&tmp_out);
     }
 }
