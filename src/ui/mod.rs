@@ -1625,7 +1625,7 @@ fn render_active_slot_rows(
     cancelled_slot
 }
 
-/// Calm theme-matched rounded-square checkbox blending seamlessly with neutral carbon buttons
+/// Calm theme-matched rounded-square checkbox using the exact matte button surface (#18181C / #1E1E23)
 fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
     let size = Vec2::splat(16.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -1638,20 +1638,16 @@ fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
 
     let (fill, border) = if *checked {
         (
-            if resp.hovered() {
-                egui::Color32::from_rgb(0x24, 0x24, 0x2B)
-            } else {
-                egui::Color32::from_rgb(0x1C, 0x1C, 0x22)
-            },
-            if resp.hovered() {
-                egui::Color32::from_rgb(0x38, 0x38, 0x42)
-            } else {
-                egui::Color32::from_rgb(0x2C, 0x2C, 0x34)
-            },
+            if resp.hovered() { BG_HOVER } else { BG_ELEVATED },
+            if resp.hovered() { BORDER_STRONG } else { BORDER_SUBTLE },
         )
     } else {
         (
-            if resp.hovered() { BG_HOVER } else { BG_ELEVATED },
+            if resp.hovered() {
+                BG_ELEVATED
+            } else {
+                egui::Color32::from_rgb(0x13, 0x13, 0x17)
+            },
             if resp.hovered() { BORDER_STRONG } else { BORDER_SUBTLE },
         )
     };
@@ -1665,10 +1661,10 @@ fn rounded_checkbox(ui: &mut egui::Ui, checked: &mut bool) -> bool {
     );
 
     if *checked {
-        let p1 = egui::pos2(rect.min.x + 4.0, rect.center().y + 0.4);
-        let p2 = egui::pos2(rect.min.x + 6.8, rect.max.y - 4.3);
-        let p3 = egui::pos2(rect.max.x - 3.8, rect.min.y + 4.5);
-        let check_stroke = Stroke::new(1.45_f32, egui::Color32::from_rgb(0xC8, 0xC8, 0xD2));
+        let p1 = egui::pos2(rect.min.x + 4.1, rect.center().y + 0.3);
+        let p2 = egui::pos2(rect.min.x + 6.9, rect.max.y - 4.4);
+        let p3 = egui::pos2(rect.max.x - 3.9, rect.min.y + 4.6);
+        let check_stroke = Stroke::new(1.35_f32, PROGRESS_FILL);
         ui.painter().line_segment([p1, p2], check_stroke);
         ui.painter().line_segment([p2, p3], check_stroke);
     }
