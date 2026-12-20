@@ -288,16 +288,11 @@ where
     .args(["-o", "%(title).80B_%(id)s.%(ext)s", "-f", &format_selector]);
 
     // Prefer direct DASH HTTPS streams (avoids HLS m3u8 MPEG-TS timestamp stutter AND unlocks full aria2c speed!)
-    // - AutoBest: VP9 (sharper YouTube quality, ZERO B-frames / ZERO ctts reordering, ~35% faster download!) + Stereo AAC
-    // - VideoMp4: Universal H.264 + Stereo AAC (clean ctts v0 MP4)
-    match mode {
-        DownloadMode::AutoBest => {
-            cmd.args(["-S", "proto:https,res,fps,vcodec:vp9,acodec:m4a"]);
-        }
-        DownloadMode::VideoMp4 => {
-            cmd.args(["-S", "proto:https,res,fps,vcodec:h264,acodec:m4a"]);
-        }
-        _ => {}
+    // Resolution first, then H.264 + 2-ch Stereo AAC:
+    // - <=1080p: 100% universal pure-CFR H.264 (stts=1, zero VFR jitter, opens on EVERY PC/phone/TV with zero codecs!)
+    // - 1440p/4K/8K: automatically picks VP9 (higher res wins before vcodec tie-breaker), avoiding AV1 black screen!
+    if matches!(mode, DownloadMode::AutoBest | DownloadMode::VideoMp4) {
+        cmd.args(["-S", "proto:https,res,fps,vcodec:h264,acodec:m4a"]);
     }
 
     // Parallel downloader via SHA-256 verified aria2c.exe (NO lowest-speed-limit abort so CDN throttling never kills valid videos!)
@@ -473,9 +468,9 @@ fn build_format_selector(mode: DownloadMode, quality: VideoQuality) -> String {
         },
         _ => match quality.max_height() {
             Some(h) => format!(
-                "bv*[protocol=https][vcodec^=vp][height<={h}]+ba[protocol=https][acodec^=mp4a][audio_channels<=2]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https][acodec^=mp4a][audio_channels<=2]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+                "bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https][acodec^=mp4a][audio_channels<=2]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01][height<={h}]+ba[protocol=https]/bv*[vcodec!^=av01][height<={h}]+ba/b[height<={h}]/bv*+ba/b"
             ),
-            None => "bv*[protocol=https][vcodec^=vp]+ba[protocol=https][acodec^=mp4a][audio_channels<=2]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https][acodec^=mp4a][audio_channels<=2]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
+            None => "bv*[protocol=https][vcodec!^=av01]+ba[protocol=https][acodec^=mp4a][audio_channels<=2]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https][acodec^=mp4a]/bv*[protocol=https][vcodec!^=av01]+ba[protocol=https]/bv*[vcodec!^=av01]+ba/bv*+ba/b".to_string(),
         },
     }
 }
